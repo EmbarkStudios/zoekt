@@ -15,6 +15,7 @@
 package search
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -120,11 +121,18 @@ func versionFromPath(path string) (string, int) {
 // ShardPaths lists the shard files in dir that a directory searcher would
 // load: for each shard name, only the newest index format this build reads.
 func ShardPaths(dir string) ([]string, error) {
-	// NOTE: if you change which file extensions are read, please update the
-	// watch implementation.
-	fs, err := filepath.Glob(filepath.Join(dir, "*.zoekt"))
+	// ReadDir, unlike Glob, reports a missing directory and treats dir literally.
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
+	}
+	var fs []string
+	for _, entry := range entries {
+		// NOTE: if you change which file extensions are read, please update the
+		// watch implementation.
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".zoekt") {
+			fs = append(fs, filepath.Join(dir, entry.Name()))
+		}
 	}
 
 	latest := map[string]int{}
@@ -142,7 +150,7 @@ func ShardPaths(dir string) ([]string, error) {
 		}
 	}
 
-	paths := fs[:0]
+	var paths []string
 	for _, fn := range fs {
 		if name, version := versionFromPath(fn); latest[name] == version {
 			paths = append(paths, fn)
@@ -153,7 +161,8 @@ func ShardPaths(dir string) ([]string, error) {
 
 func (s *DirectoryWatcher) scan() error {
 	fs, err := ShardPaths(s.dir)
-	if err != nil {
+	// A removed directory unloads every shard, as an empty one does.
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 

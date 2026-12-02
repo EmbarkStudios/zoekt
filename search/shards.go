@@ -283,9 +283,26 @@ func NewShardSearcher(paths []string) (zoekt.Streamer, error) {
 	}
 
 	ss := newShardedSearcher(int64(runtime.GOMAXPROCS(0)))
-	ss.replace(shards)
+	if err := replaceOrRecover(ss, shards); err != nil {
+		for _, loaded := range shards {
+			loaded.Close()
+		}
+		return nil, err
+	}
 	ss.markReady()
 	return &typeRepoSearcher{Streamer: &shardSearcher{shardedSearcher: ss}}, nil
+}
+
+// replaceOrRecover reports a shard that loaded but panics when listed as an
+// error, so a corrupt shard fails NewShardSearcher instead of the process.
+func replaceOrRecover(ss *shardedSearcher, shards map[string]zoekt.Searcher) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("list shards: %v", r)
+		}
+	}()
+	ss.replace(shards)
+	return nil
 }
 
 // shardSearcher owns a fixed shard set, so Close can unmap it directly.
@@ -1283,8 +1300,16 @@ func (ss *shardedSearcher) List(ctx context.Context, q query.Q, opts *zoekt.List
 	}
 	close(feeder)
 
+	// Wait for the workers even on an early error, so no shard is read after
+	// List returns and a caller may close it.
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	for range runtime.GOMAXPROCS(0) {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			for s := range feeder {
 				listOneShard(ctx, s, q, opts, all)
 			}

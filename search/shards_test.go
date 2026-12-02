@@ -1467,9 +1467,11 @@ func TestNewShardSearcher(t *testing.T) {
 	writeTestShard(t, filepath.Join(dir, "two_v16.00000.zoekt"), &zoekt.Repository{ID: 2, Name: "two"},
 		index.Document{Name: "b.go", Content: []byte("needle\n")},
 		index.Document{Name: "c.go", Content: []byte("haystack\n")})
-	// An older index format of a loaded shard name is skipped.
+	// Older and too new index formats of a loaded shard name are skipped.
 	writeTestShard(t, filepath.Join(dir, "two_v15.00000.zoekt"), &zoekt.Repository{ID: 2, Name: "two"},
 		index.Document{Name: "stale.go", Content: []byte("needle\n")})
+	writeTestShard(t, filepath.Join(dir, "two_v99.00000.zoekt"), &zoekt.Repository{ID: 2, Name: "two"},
+		index.Document{Name: "future.go", Content: []byte("needle\n")})
 
 	paths, err := ShardPaths(dir)
 	if err != nil {
@@ -1521,6 +1523,17 @@ func TestNewShardSearcher(t *testing.T) {
 		t.Fatalf("exact counts = %+v, want 3 matches in 2 files", counts)
 	}
 
+	expired, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, counts, err := counted.SearchWithExactCount(ctx, expired, q, bounded); err != nil || counts != nil {
+		t.Fatalf("expired count context: counts = %+v, err = %v; want nil counts and no error", counts, err)
+	}
+
+	whole, err := ss.Search(ctx, q, &zoekt.SearchOptions{Whole: true})
+	if err != nil || len(whole.Files) == 0 {
+		t.Fatalf("whole search: %v, err %v", whole, err)
+	}
+
 	rl, err := ss.List(ctx, &query.Const{Value: true}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1530,6 +1543,12 @@ func TestNewShardSearcher(t *testing.T) {
 	}
 
 	ss.Close()
+	// Results must stay readable after Close unmaps the shards.
+	for _, f := range whole.Files {
+		if !bytes.Contains(f.Content, []byte("needle")) {
+			t.Fatalf("content of %s after Close = %q", f.FileName, f.Content)
+		}
+	}
 	if res, err := ss.Search(ctx, q, &zoekt.SearchOptions{}); err != nil || len(res.Files) != 0 {
 		t.Fatalf("search after Close: %d files, err %v; want no shards searched", len(res.Files), err)
 	}
@@ -1550,5 +1569,8 @@ func TestNewShardSearcherFailsOnBadShard(t *testing.T) {
 	}
 	if _, err := NewShardSearcher([]string{filepath.Join(dir, "missing.zoekt")}); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("err = %v, want os.ErrNotExist", err)
+	}
+	if _, err := ShardPaths(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ShardPaths err = %v, want os.ErrNotExist", err)
 	}
 }
