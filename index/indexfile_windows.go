@@ -1,10 +1,3 @@
-// Copyright 2025 Embark Studios. Windows mmap-based IndexFile implementation.
-//
-// Uses edsrzf/mmap-go which wraps CreateFileMapping/MapViewOfFile on Windows,
-// providing the same zero-copy read performance as unix mmap.
-
-//go:build windows
-
 package index
 
 import (
@@ -23,14 +16,10 @@ type mmapedIndexFile struct {
 }
 
 func (f *mmapedIndexFile) Read(off, sz uint32) ([]byte, error) {
-	if off > off+sz || off+sz > uint32(len(f.data)) {
-		return nil, fmt.Errorf("out of bounds: %d, len %d, name %s", off+sz, len(f.data), f.name)
+	if off > off+sz || off+sz > f.size {
+		return nil, fmt.Errorf("out of bounds: %d, len %d, name %s", off+sz, f.size, f.name)
 	}
 	return f.data[off : off+sz], nil
-}
-
-func (f *mmapedIndexFile) Name() string {
-	return f.name
 }
 
 func (f *mmapedIndexFile) Size() (uint32, error) {
@@ -39,38 +28,33 @@ func (f *mmapedIndexFile) Size() (uint32, error) {
 
 func (f *mmapedIndexFile) Close() {
 	if err := f.data.Unmap(); err != nil {
-		log.Printf("WARN failed to Unmap %s: %v", f.name, err)
+		log.Printf("WARN failed to unmap %s: %v", f.name, err)
 	}
 }
 
-// NewIndexFile returns a new index file backed by mmap on Windows.
-// Uses CreateFileMapping/MapViewOfFile via the mmap-go library.
+func (f *mmapedIndexFile) Name() string {
+	return f.name
+}
+
+// NewIndexFile returns a new index file. The index file takes
+// ownership of the passed in file, and may close it.
 func NewIndexFile(f *os.File) (IndexFile, error) {
+	defer f.Close()
+
 	fi, err := f.Stat()
 	if err != nil {
-		f.Close()
 		return nil, err
 	}
 
 	sz := fi.Size()
 	if sz >= math.MaxUint32 {
-		f.Close()
 		return nil, fmt.Errorf("file %s too large: %d", f.Name(), sz)
 	}
 
-	if sz == 0 {
-		f.Close()
-		return nil, fmt.Errorf("file %s is empty", f.Name())
-	}
-
-	data, err := mmap.Map(f, mmap.RDONLY, 0)
+	data, err := mmap.MapRegion(f, int(sz), mmap.RDONLY, 0, 0)
 	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("mmap %s: %w", f.Name(), err)
+		return nil, fmt.Errorf("memory mapping %s: %w", f.Name(), err)
 	}
-
-	// Close the file handle — the mapping keeps the data accessible.
-	f.Close()
 
 	return &mmapedIndexFile{
 		name: f.Name(),

@@ -132,6 +132,7 @@ type boundedFileCollector struct {
 	limit            int
 	matchLimit       int
 	chunkMatches     bool
+	numContextLines  int
 	nextSequence     uint64
 	scoreLeaders     []retainedFileMatch
 	extensionLeaders []retainedFileMatch
@@ -143,9 +144,10 @@ func newBoundedFileCollector(opts *zoekt.SearchOptions) *boundedFileCollector {
 		limit = opts.ShardMaxMatchCount
 	}
 	return &boundedFileCollector{
-		limit:        limit,
-		matchLimit:   opts.MaxMatchDisplayCount,
-		chunkMatches: opts.ChunkMatches,
+		limit:           limit,
+		matchLimit:      opts.MaxMatchDisplayCount,
+		chunkMatches:    opts.ChunkMatches,
+		numContextLines: opts.NumContextLines,
 	}
 }
 
@@ -161,7 +163,7 @@ func (c *boundedFileCollector) Add(file zoekt.FileMatch) {
 func (c *boundedFileCollector) limitFileMatches(file *zoekt.FileMatch) {
 	if c.matchLimit > 0 {
 		if c.chunkMatches {
-			limitChunkMatches(file, c.matchLimit)
+			limitChunkMatches(file, c.matchLimit, c.numContextLines)
 		} else {
 			limitLineMatches(file, c.matchLimit)
 		}

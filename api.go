@@ -51,7 +51,8 @@ type FileMatch struct {
 	// was mounted.
 	SubRepositoryPath string `json:",omitempty"`
 
-	// Commit SHA1 (hex) of the (sub)repo holding the file.
+	// Commit SHA1 (hex) of the (sub)repo holding the file. If Branches is not
+	// empty, Version is the commit for Branches[0].
 	Version string `json:",omitempty"`
 
 	// Detected language of the result.
@@ -395,9 +396,14 @@ type Stats struct {
 	// Files for which we loaded file content to verify substring matches
 	FilesLoaded int
 
-	// Candidate files whose contents weren't examined because we
-	// gathered enough matches.
+	// Candidate files whose contents weren't examined because a search limit
+	// was reached or the search context was canceled.
 	FilesSkipped int
+
+	// FilesSkippedDueToCancellation is the portion of FilesSkipped caused by a
+	// context cancellation observed while searching a shard. This includes
+	// cancellations caused by deadlines and internal search limits.
+	FilesSkippedDueToCancellation int
 
 	// Shards that we scanned to find matches.
 	ShardsScanned int
@@ -437,7 +443,7 @@ type Stats struct {
 }
 
 func (s *Stats) sizeBytes() (sz uint64) {
-	sz = 16 * 8 // This assumes we are running on a 64-bit architecture
+	sz = 17 * 8 // This assumes we are running on a 64-bit architecture
 	sz += 1     // FlushReason
 
 	return
@@ -451,6 +457,7 @@ func (s *Stats) Add(o Stats) {
 	s.FilesConsidered += o.FilesConsidered
 	s.FilesLoaded += o.FilesLoaded
 	s.FilesSkipped += o.FilesSkipped
+	s.FilesSkippedDueToCancellation += o.FilesSkippedDueToCancellation
 	s.MatchCount += o.MatchCount
 	s.NgramMatches += o.NgramMatches
 	s.NgramLookups += o.NgramLookups
@@ -476,24 +483,25 @@ func (s *Stats) Zero() bool {
 		return true
 	}
 
-	return !(s.ContentBytesLoaded > 0 ||
-		s.IndexBytesLoaded > 0 ||
-		s.Crashes > 0 ||
-		s.FileCount > 0 ||
-		s.FilesConsidered > 0 ||
-		s.FilesLoaded > 0 ||
-		s.FilesSkipped > 0 ||
-		s.MatchCount > 0 ||
-		s.NgramMatches > 0 ||
-		s.NgramLookups > 0 ||
-		s.ShardFilesConsidered > 0 ||
-		s.ShardsScanned > 0 ||
-		s.ShardsSkipped > 0 ||
-		s.ShardsSkippedFilter > 0 ||
-		s.Wait > 0 ||
-		s.MatchTreeConstruction > 0 ||
-		s.MatchTreeSearch > 0 ||
-		s.RegexpsConsidered > 0)
+	return s.ContentBytesLoaded <= 0 &&
+		s.IndexBytesLoaded <= 0 &&
+		s.Crashes <= 0 &&
+		s.FileCount <= 0 &&
+		s.FilesConsidered <= 0 &&
+		s.FilesLoaded <= 0 &&
+		s.FilesSkipped <= 0 &&
+		s.FilesSkippedDueToCancellation <= 0 &&
+		s.MatchCount <= 0 &&
+		s.NgramMatches <= 0 &&
+		s.NgramLookups <= 0 &&
+		s.ShardFilesConsidered <= 0 &&
+		s.ShardsScanned <= 0 &&
+		s.ShardsSkipped <= 0 &&
+		s.ShardsSkippedFilter <= 0 &&
+		s.Wait <= 0 &&
+		s.MatchTreeConstruction <= 0 &&
+		s.MatchTreeSearch <= 0 &&
+		s.RegexpsConsidered <= 0
 }
 
 // Progress contains information about the global progress of the running search query.
@@ -645,6 +653,34 @@ type Repository struct {
 	// FileTombstones is a set of file paths that should be ignored across all branches
 	// in this shard.
 	FileTombstones map[string]struct{} `json:",omitempty"`
+
+	// SkippedFiles counts the documents of this repository in this shard that
+	// were skipped at index time. It is per-shard index metadata: set when read
+	// with ReadMetadata*, zero for shards written before Zoekt recorded it, and
+	// kept by merge, explode and .meta rewrites. The indexserver sums it over
+	// a repository's shards and reports it to Sourcegraph.
+	//
+	// It is always zero in List results and is not part of the Repository
+	// protobuf.
+	SkippedFiles SkippedFiles `json:",omitzero"`
+}
+
+// ParseRepoID parses a repository ID, such as the value of the "zoekt.repoid"
+// git config key. The value must be a decimal integer that fits in 32 bits.
+// Malformed or out-of-range values return an error rather than being silently
+// clamped: a clamped ID would collide with the IDs
+// of other repositories in repository lists, compound shard lookups and
+// tombstones.
+func ParseRepoID(s string) (uint32, error) {
+	id, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		var numErr *strconv.NumError
+		if errors.As(err, &numErr) {
+			err = numErr.Err
+		}
+		return 0, fmt.Errorf("invalid repository ID %q: %w", s, err)
+	}
+	return uint32(id), nil
 }
 
 func (r *Repository) UnmarshalJSON(data []byte) error {
@@ -658,14 +694,28 @@ func (r *Repository) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	if v, ok := repo.RawConfig["repoid"]; ok {
-		id, _ := strconv.ParseUint(v, 10, 32)
-		r.ID = uint32(id)
+	// ID and TenantID are stored in the JSON. RawConfig only fills them in for
+	// shards written before those fields existed, and an invalid value there
+	// is ignored rather than replacing the stored one.
+	if v, ok := repo.RawConfig["repoid"]; ok && r.ID == 0 {
+		if id, err := ParseRepoID(v); err == nil {
+			r.ID = id
+		}
 	}
 
-	if v, ok := repo.RawConfig["tenantID"]; ok {
-		id, _ := strconv.ParseInt(v, 10, 64)
-		r.TenantID = int(id)
+	if v, ok := repo.RawConfig["tenantID"]; ok && r.TenantID == 0 {
+		if id, err := strconv.Atoi(v); err == nil {
+			r.TenantID = id
+		}
+	}
+
+	// Shards are searched and merged in priority order, and results report it,
+	// whatever ranks the repository, so always read it.
+	if v, ok := repo.RawConfig["priority"]; ok {
+		r.priority, err = strconv.ParseFloat(v, 64)
+		if err != nil {
+			r.priority = 0
+		}
 	}
 
 	// Sourcegraph indexserver doesn't set repo.Rank, so we set it here. Setting it
@@ -677,12 +727,7 @@ func (r *Repository) UnmarshalJSON(data []byte) error {
 		// We use the number of months since 1970 as a simple measure of repo freshness.
 		// It is monotonically increasing and stable across re-indexes and restarts.
 		r.Rank = monthsSince1970(repo.LatestCommitDate)
-	} else if v, ok := repo.RawConfig["priority"]; ok {
-		r.priority, err = strconv.ParseFloat(v, 64)
-		if err != nil {
-			r.priority = 0
-		}
-
+	} else if _, ok := repo.RawConfig["priority"]; ok {
 		// Sourcegraph indexserver doesn't set repo.Rank, so we set it here
 		// based on priority. Setting it on read instead of during indexing
 		// allows us to avoid a complete reindex.
@@ -804,6 +849,11 @@ type RepoStats struct {
 	// ContentBytes is the amount of RAM used for raw content.
 	ContentBytes int64
 
+	// FileContentBytes is the total length of the documents' contents. Unlike
+	// ContentBytes it does not include file names. It is the file length that
+	// BM25 scoring uses, see SearchOptions.BM25AverageFileLength.
+	FileContentBytes int64
+
 	// Sourcegraph specific stats below. These are not as efficient to calculate
 	// as the above statistics. We experimentally measured about a 10% slower
 	// shard load time. However, we find these values very useful to track and
@@ -828,6 +878,37 @@ type RepoStats struct {
 	OtherBranchesNewLinesCount uint64
 }
 
+// SkippedFiles counts documents skipped at index time, per reason.
+type SkippedFiles struct {
+	TooLarge        SkippedFileCount `json:",omitzero"`
+	TooSmall        SkippedFileCount `json:",omitzero"`
+	Binary          SkippedFileCount `json:",omitzero"`
+	TooManyTrigrams SkippedFileCount `json:",omitzero"`
+}
+
+// Add adds the counts of o to s.
+func (s *SkippedFiles) Add(o *SkippedFiles) {
+	s.TooLarge.add(&o.TooLarge)
+	s.TooSmall.add(&o.TooSmall)
+	s.Binary.add(&o.Binary)
+	s.TooManyTrigrams.add(&o.TooManyTrigrams)
+}
+
+// SkippedFileCount counts skipped documents of one reason.
+type SkippedFileCount struct {
+	// Total is the number of skipped documents. A document with the same
+	// contents on several branches is counted once.
+	Total uint64 `json:",omitzero"`
+
+	// DefaultBranch is the number of skipped documents on the default branch.
+	DefaultBranch uint64 `json:",omitzero"`
+}
+
+func (c *SkippedFileCount) add(o *SkippedFileCount) {
+	c.Total += o.Total
+	c.DefaultBranch += o.DefaultBranch
+}
+
 func (s *RepoStats) Add(o *RepoStats) {
 	// can't update Repos, since one repo may have multiple
 	// shards.
@@ -835,6 +916,7 @@ func (s *RepoStats) Add(o *RepoStats) {
 	s.IndexBytes += o.IndexBytes
 	s.Documents += o.Documents
 	s.ContentBytes += o.ContentBytes
+	s.FileContentBytes += o.FileContentBytes
 
 	// Sourcegraph specific
 	s.NewLinesCount += o.NewLinesCount
@@ -953,7 +1035,7 @@ type RepoListField int
 
 const (
 	RepoListFieldRepos    RepoListField = 0
-	RepoListFieldReposMap               = 2
+	RepoListFieldReposMap RepoListField = 2
 )
 
 type ListOptions struct {
@@ -979,6 +1061,22 @@ func (o *ListOptions) String() string {
 	return fmt.Sprintf("%#v", o)
 }
 
+// SchedulingClass controls which scheduler queue admits a search request.
+type SchedulingClass int8
+
+const (
+	// SchedulingClassInteractive is the default for latency-sensitive searches.
+	SchedulingClassInteractive SchedulingClass = iota
+	// SchedulingClassBatch is for bulk searches that should not consume
+	// interactive scheduler capacity.
+	SchedulingClassBatch
+)
+
+// ErrOverloaded is returned when a search is rejected because the server
+// could not start it in time. No shards were searched. Over gRPC it is
+// reported as codes.ResourceExhausted.
+var ErrOverloaded = errors.New("zoekt: search rejected because the server is overloaded")
+
 type SearchOptions struct {
 	// Return an upper-bound estimate of eligible documents in
 	// stats.ShardFilesConsidered.
@@ -1002,13 +1100,20 @@ type SearchOptions struct {
 	// be set to 1 to find all repositories containing a result.
 	ShardRepoMaxMatchCount int
 
-	// Abort the search after this much time has passed.
+	// Abort the search after this much time has passed since the request
+	// arrived. Time spent waiting for the scheduler counts against it. If the
+	// search cannot be admitted to the scheduler within half this time it
+	// fails with ErrOverloaded.
 	MaxWallTime time.Duration
 
 	// FlushWallTime if non-zero will stop streaming behaviour at first and
 	// instead will collate and sort results. At FlushWallTime the results will
 	// be sent and then the behaviour will revert to the normal streaming.
 	FlushWallTime time.Duration
+
+	// SchedulingClass selects the scheduler queue used to admit this request.
+	// The zero value is SchedulingClassInteractive.
+	SchedulingClass SchedulingClass
 
 	// Truncates the number of documents (i.e. files) after collating and
 	// sorting the results.
@@ -1039,15 +1144,17 @@ type SearchOptions struct {
 	// When enabled, all other scoring signals are ignored, including document ranks.
 	UseBM25Scoring bool
 
-	// Trace turns on opentracing for this request if true and if the Jaeger address was provided as
-	// a command-line flag
-	Trace bool
+	// EXPERIMENTAL. If greater than zero and UseBM25Scoring is set, BM25 uses
+	// this average file length in bytes instead of the average of the shard
+	// that holds the file. By default each shard has its own average, so the
+	// score of a file depends on which shard holds it. Set this to give a file
+	// the same score for every shard layout, for example to
+	// sum(RepoStats.FileContentBytes) / sum(RepoStats.Documents) over the
+	// shards being searched.
+	BM25AverageFileLength float64
 
 	// If set, the search results will contain debug information for scoring.
 	DebugScore bool
-
-	// SpanContext is the opentracing span context, if it exists, from the zoekt client
-	SpanContext map[string]string
 }
 
 func (o *SearchOptions) SetDefaults() {
@@ -1105,17 +1212,16 @@ func (s *SearchOptions) String() string {
 
 	addDuration("MaxWallTime", s.MaxWallTime)
 	addDuration("FlushWallTime", s.FlushWallTime)
+	addInt("SchedulingClass", int(s.SchedulingClass))
 
 	addBool("EstimateDocCount", s.EstimateDocCount)
 	addBool("Whole", s.Whole)
 	addBool("ChunkMatches", s.ChunkMatches)
 	addBool("UseBM25Scoring", s.UseBM25Scoring)
-	addBool("Trace", s.Trace)
-	addBool("DebugScore", s.DebugScore)
-
-	for k, v := range s.SpanContext {
-		add("SpanContext."+k, strconv.Quote(v))
+	if s.BM25AverageFileLength != 0 {
+		add("BM25AverageFileLength", strconv.FormatFloat(s.BM25AverageFileLength, 'g', -1, 64))
 	}
+	addBool("DebugScore", s.DebugScore)
 
 	b.WriteByte('}')
 	return b.String()

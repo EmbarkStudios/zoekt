@@ -5,20 +5,20 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/sourcegraph/log/logtest"
 
 	"github.com/sourcegraph/zoekt"
 )
 
 func TestQueue(t *testing.T) {
 	backoffDuration := 1 * time.Millisecond
-	queue := NewQueue(backoffDuration, backoffDuration, logtest.Scoped(t))
+	queue := NewQueue(backoffDuration, backoffDuration, newTestLogger(t))
 
 	for i := range 100 {
 		queue.AddOrUpdate(mkHEADIndexOptions(i, strconv.Itoa(i)))
@@ -63,7 +63,7 @@ func TestQueueFIFO(t *testing.T) {
 	// Tests that the queue fallbacks to FIFO if everything has the same
 	// priority
 	backoffDuration := 1 * time.Millisecond
-	queue := NewQueue(backoffDuration, backoffDuration, logtest.Scoped(t))
+	queue := NewQueue(backoffDuration, backoffDuration, newTestLogger(t))
 
 	for i := range 100 {
 		queue.AddOrUpdate(mkHEADIndexOptions(i, strconv.Itoa(i)))
@@ -89,7 +89,7 @@ func TestQueueFIFO(t *testing.T) {
 
 func TestQueue_MaybeRemoveMissing(t *testing.T) {
 	backoffDuration := 1 * time.Millisecond
-	queue := NewQueue(backoffDuration, backoffDuration, logtest.Scoped(t))
+	queue := NewQueue(backoffDuration, backoffDuration, newTestLogger(t))
 
 	queue.AddOrUpdate(IndexOptions{RepoID: 1, Name: "foo"})
 	queue.AddOrUpdate(IndexOptions{RepoID: 2, Name: "bar"})
@@ -107,7 +107,7 @@ func TestQueue_MaybeRemoveMissing(t *testing.T) {
 
 func TestQueue_Bump(t *testing.T) {
 	backoffDuration := 1 * time.Millisecond
-	queue := NewQueue(backoffDuration, backoffDuration, logtest.Scoped(t))
+	queue := NewQueue(backoffDuration, backoffDuration, newTestLogger(t))
 
 	queue.AddOrUpdate(IndexOptions{RepoID: 1, Name: "foo"})
 	queue.AddOrUpdate(IndexOptions{RepoID: 2, Name: "bar"})
@@ -132,6 +132,82 @@ func TestQueue_Bump(t *testing.T) {
 
 	if d := cmp.Diff(want, got); d != "" {
 		t.Errorf("unexpected items bumped into the queue (-want, +got):\n%s", d)
+	}
+}
+
+func TestQueueChangedAfterBump(t *testing.T) {
+	q := NewQueue(0, 0, newTestLogger(t))
+	q.AddOrUpdate(mkHEADIndexOptions(1, "old"))
+	item, _ := q.Pop()
+	q.SetIndexed(item.Opts, indexStateSuccess)
+	q.Bump([]uint32{1})
+
+	// Repo 2 really needs indexing before repo 1's new commit arrives.
+	q.AddOrUpdate(mkHEADIndexOptions(2, "pending"))
+	changed := time.Now()
+	q.AddOrUpdate(mkHEADIndexOptions(1, "new"))
+	afterChange := time.Now()
+	q.AddOrUpdate(mkHEADIndexOptions(3, "later"))
+	// A second commit must preserve repo 1's age and position ahead of 3.
+	q.AddOrUpdate(mkHEADIndexOptions(1, "newer"))
+
+	for _, id := range []uint32{2, 1, 3} {
+		got, ok := q.Pop()
+		if !ok || got.Opts.RepoID != id {
+			t.Fatalf("Pop: got %+v, %v; want repo %d", got, ok, id)
+		}
+		if id == 1 {
+			if got.Opts.Branches[0].Version != "newer" {
+				t.Fatalf("did not retain latest commit: %+v", got)
+			}
+			if got.DateAddedToQueue.Before(changed) || got.DateAddedToQueue.After(afterChange) {
+				t.Fatalf("age must start at first unindexed change, got %v outside [%v, %v]", got.DateAddedToQueue, changed, afterChange)
+			}
+		}
+	}
+}
+
+// TestQueueUnassignedWhileIndexing follows the Run loop for a repository that
+// is unassigned while its index job runs and is later assigned again.
+func TestQueueUnassignedWhileIndexing(t *testing.T) {
+	q := NewQueue(0, 0, newTestLogger(t))
+	repo1 := mkHEADIndexOptions(1, "a")
+	repo1.TenantID = 1
+	q.AddOrUpdate(repo1)
+	q.AddOrUpdate(mkHEADIndexOptions(2, "b"))
+
+	// A worker starts indexing repo 1.
+	item, _ := q.Pop()
+	if item.Opts.RepoID != 1 {
+		t.Fatalf("popped %+v, want repo 1", item.Opts)
+	}
+
+	// The next sync no longer assigns repo 1, then the index job finishes.
+	q.MaybeRemoveMissing([]uint32{2})
+	q.SetIndexed(item.Opts, indexStateSuccess)
+
+	// A later sync assigns repo 1 again. Its options did not change, so only
+	// Bump and ForceIterateIndexOptions for the missing IDs can enqueue it.
+	ids := []uint32{1, 2}
+	q.MaybeRemoveMissing(ids)
+	missing := q.Bump(ids)
+	if slices.Contains(missing, 1) {
+		return // Run fetches repo 1's options afresh.
+	}
+	for {
+		got, ok := q.Pop()
+		if !ok {
+			t.Fatalf("repo 1 is neither missing nor queued (missing=%v)", missing)
+		}
+		if got.Opts.RepoID == 1 {
+			if d := cmp.Diff(repo1, got.Opts); d != "" {
+				t.Fatalf("repo 1 queued with wrong options (-want +got):\n%s", d)
+			}
+			return
+		}
+		if got.Opts.RepoID != 2 {
+			t.Fatalf("queue returned options for an unknown repo: %+v", got.Opts)
+		}
 	}
 }
 
@@ -171,7 +247,7 @@ func TestQueue_Integration_DebugQueue(t *testing.T) {
 	}
 
 	backoffDuration := 1 * time.Millisecond
-	queue := NewQueue(backoffDuration, backoffDuration, logtest.Scoped(t))
+	queue := NewQueue(backoffDuration, backoffDuration, newTestLogger(t))
 
 	// setup: add two repositories to the queue and pop one of them
 	poppedRepository := mkHEADIndexOptions(0, "popped")

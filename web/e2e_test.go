@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -33,55 +32,9 @@ import (
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
+	"github.com/sourcegraph/zoekt/internal/shardtest"
 	"github.com/sourcegraph/zoekt/query"
 )
-
-// TODO(hanwen): cut & paste from ../ . Should create internal test
-// util package.
-type memSeeker struct {
-	data []byte
-}
-
-func (s *memSeeker) Close() {}
-func (s *memSeeker) Read(off, sz uint32) ([]byte, error) {
-	return s.data[off : off+sz], nil
-}
-
-func (s *memSeeker) Size() (uint32, error) {
-	return uint32(len(s.data)), nil
-}
-
-func (s *memSeeker) Name() string {
-	return "memSeeker"
-}
-
-func searcherForTest(t *testing.T, b *index.ShardBuilder) zoekt.Streamer {
-	var buf bytes.Buffer
-	if err := b.Write(&buf); err != nil {
-		t.Fatal(err)
-	}
-	f := &memSeeker{buf.Bytes()}
-
-	searcher, err := index.NewSearcher(f)
-	if err != nil {
-		t.Fatalf("NewSearcher: %v", err)
-	}
-
-	return adapter{Searcher: searcher}
-}
-
-type adapter struct {
-	zoekt.Searcher
-}
-
-func (a adapter) StreamSearch(ctx context.Context, q query.Q, opts *zoekt.SearchOptions, sender zoekt.Sender) (err error) {
-	sr, err := a.Searcher.Search(ctx, q, opts)
-	if err != nil {
-		return err
-	}
-	sender.Send(sr)
-	return nil
-}
 
 func TestBasic(t *testing.T) {
 	b, err := index.NewShardBuilder(&zoekt.Repository{
@@ -106,7 +59,7 @@ func TestBasic(t *testing.T) {
 		t.Fatalf("Add: %v", err)
 	}
 
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -177,7 +130,7 @@ func TestPrint(t *testing.T) {
 		t.Fatalf("Add: %v", err)
 	}
 
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -202,6 +155,68 @@ func TestPrint(t *testing.T) {
 	}
 }
 
+func TestPrintSubRepository(t *testing.T) {
+	b, err := index.NewShardBuilder(&zoekt.Repository{
+		Name:                 "super",
+		FileURLTemplate:      `{{ URLJoinPath "https://example.com/super/blob" .Version .Path }}`,
+		LineFragmentTemplate: "#L{{.LineNumber}}",
+		Branches:             []zoekt.RepositoryBranch{{Name: "main", Version: "1111"}},
+		SubRepoMap: map[string]*zoekt.Repository{
+			"lib": {
+				Name:     "example.com/lib",
+				Branches: []zoekt.RepositoryBranch{{Name: "main", Version: "2222"}},
+			},
+			"tpl": {
+				Name:            "example.com/tpl",
+				FileURLTemplate: `{{ URLJoinPath "https://example.com/tpl/blob" .Version .Path }}`,
+				Branches:        []zoekt.RepositoryBranch{{Name: "main", Version: "3333"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewShardBuilder: %v", err)
+	}
+	for _, doc := range []index.Document{
+		{Name: "top.txt", Content: []byte("top water\n")},
+		{Name: "lib/f.txt", SubRepositoryPath: "lib", Content: []byte("lib water\n")},
+		{Name: "tpl/g.txt", SubRepositoryPath: "tpl", Content: []byte("tpl water\n")},
+	} {
+		doc.Branches = []string{"main"}
+		if err := b.Add(doc); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+	}
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
+	srv := Server{
+		Searcher: s,
+		Top:      Top,
+		HTML:     true,
+	}
+
+	mux, err := NewMux(&srv)
+	if err != nil {
+		t.Fatalf("NewMux: %v", err)
+	}
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// lib has no URL template, so its file links to the print page. That
+	// looks files up by the indexed repository and the full path, and names
+	// its lines #lN. A URL template still gets the subrepository's own path
+	// and version.
+	checkNeedles(t, ts, "/search?q=water", []string{
+		`href="https://example.com/super/blob/1111/top.txt#L1"`,
+		`href="print?b=main&amp;f=lib%2Ff.txt&amp;q=water&amp;r=super"`,
+		`href="print?b=main&amp;f=lib%2Ff.txt&amp;q=water&amp;r=super#l1"`,
+		`href="https://example.com/tpl/blob/3333/g.txt"`,
+	})
+	checkNeedles(t, ts, "/print?b=main&f=lib%2Ff.txt&q=water&r=super", []string{
+		`id="l1"`,
+		"lib water",
+	})
+}
+
 func TestPrintDefault(t *testing.T) {
 	b, err := index.NewShardBuilder(&zoekt.Repository{
 		Name:     "name",
@@ -218,7 +233,7 @@ func TestPrintDefault(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -240,6 +255,45 @@ func TestPrintDefault(t *testing.T) {
 	} {
 		checkNeedles(t, ts, req, needles)
 	}
+}
+
+func TestPrintBranchIsExact(t *testing.T) {
+	b, err := index.NewShardBuilder(&zoekt.Repository{
+		Name: "name",
+		Branches: []zoekt.RepositoryBranch{
+			{Name: "main", Version: "1111"},
+			{Name: "main-old", Version: "2222"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewShardBuilder: %v", err)
+	}
+	for _, doc := range []index.Document{
+		{Name: "f", Content: []byte("new water\n"), Branches: []string{"main"}},
+		{Name: "f", Content: []byte("old water\n"), Branches: []string{"main-old"}},
+	} {
+		if err := b.Add(doc); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+	}
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
+	srv := Server{
+		Searcher: s,
+		Top:      Top,
+		HTML:     true,
+	}
+
+	mux, err := NewMux(&srv)
+	if err != nil {
+		t.Fatalf("NewMux: %v", err)
+	}
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// b=main must not also pick the copy on main-old.
+	checkNeedles(t, ts, "/print?b=main&f=f&q=water&r=name", []string{"new water"})
+	checkNeedles(t, ts, "/print?b=main-old&f=f&q=water&r=name", []string{"old water"})
 }
 
 func checkNeedles(t *testing.T, ts *httptest.Server, req string, needles []string) {
@@ -288,7 +342,7 @@ func TestFormatJson(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -364,7 +418,7 @@ func TestContextLines(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -593,6 +647,12 @@ func TestContextLines(t *testing.T) {
 	} {
 		checkResultMatches(t, ts, req, expected)
 	}
+
+	// The HTML page numbers the context lines around the match on line 4.
+	checkNeedles(t, ts, "/search?q=our&ctx=2", []string{
+		"<u>2</u>:</span>\n<span class=\"noselect\"><u>3</u>:</span>\n<span class=\"noselect\"><a href=",
+		"<u>4</u></a>:</span>\n<span class=\"noselect\"><u>5</u>:</span>\n<span class=\"noselect\"><u>6</u>:</span>",
+	})
 }
 
 func matchesPartiallyEqual(a, b []Match) bool {
@@ -667,7 +727,7 @@ func TestContextLinesMustBeValid(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -711,7 +771,7 @@ type crashSearcher struct {
 
 func (s *crashSearcher) Search(ctx context.Context, q query.Q, opts *zoekt.SearchOptions) (*zoekt.SearchResult, error) {
 	res := zoekt.SearchResult{}
-	res.Stats.Crashes = 1
+	res.Crashes = 1
 	return &res, nil
 }
 
@@ -760,7 +820,7 @@ func TestHostCustomization(t *testing.T) {
 		t.Fatalf("Add: %v", err)
 	}
 
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -814,7 +874,7 @@ func TestDupResult(t *testing.T) {
 			t.Fatalf("Add: %v", err)
 		}
 	}
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -863,7 +923,7 @@ func TestTruncateLine(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -920,7 +980,7 @@ func TestHealthz(t *testing.T) {
 			t.Fatalf("Add: %v", err)
 		}
 	}
-	s := searcherForTest(t, b)
+	s := shardtest.Streamer{Searcher: shardtest.Searcher(t, b)}
 	srv := Server{
 		Searcher: s,
 		Top:      Top,
@@ -963,20 +1023,30 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
-func assertResults(t *testing.T, files []zoekt.FileMatch, want string) {
-	t.Helper()
-
-	var lines []string
-	for _, fm := range files {
-		for _, cm := range fm.ChunkMatches {
-			lines = append(lines, fmt.Sprintf("%s: %s", fm.FileName, string(cm.Content)))
-		}
+func TestReadyz(t *testing.T) {
+	ready := false
+	srv := Server{
+		Searcher: nil,
+		Ready:    func() bool { return ready },
+		Top:      Top,
 	}
-	sort.Strings(lines)
-	got := strings.TrimSpace(strings.Join(lines, "\n"))
-	want = strings.TrimSpace(want)
 
-	if d := cmp.Diff(want, got); d != "" {
-		t.Fatalf("unexpected results (-want, +got):\n%s", d)
+	mux, err := NewMux(&srv)
+	if err != nil {
+		t.Fatalf("NewMux: %v", err)
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if got, want := response.Code, http.StatusServiceUnavailable; got != want {
+		t.Fatalf("before initial load: got status %d, want %d", got, want)
+	}
+
+	ready = true
+	response = httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+	if got, want := response.Code, http.StatusOK; got != want {
+		t.Fatalf("after initial load: got status %d, want %d", got, want)
 	}
 }

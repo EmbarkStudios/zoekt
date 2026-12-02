@@ -3,7 +3,7 @@
 OBJECTIVE
 =========
 
-Provide full text code search for git based corpuses.
+Provide full text code search for Git based corpuses.
 
 Goals:
 
@@ -101,7 +101,7 @@ compare the candidate matches without regard for case.
 UTF-8
 -----
 
-UTF-8 is the defacto encoding for unicode. Zoekt assumes that files
+UTF-8 is the de facto encoding for Unicode. Zoekt assumes that files
 are UTF-8 encoded.  Characters have differing widths in UTF-8, so we
 use rune offsets in the trigram index, and convert those back to bytes
 with a lookup table: every 100 runes, we store the rune-index to
@@ -132,8 +132,9 @@ Index format
 The index is organized in shards, where each shard is a file, laid out
 such that it can be mmap'd efficiently.
 
-Each shard contains data for one code repository. The basic data in an
-index shard are the following
+A shard can contain one repository or, after shard merging, multiple
+repositories in a compound shard. The basic data in an index shard are the
+following
 
    * file contents
    * filenames
@@ -164,7 +165,7 @@ shards.
 Ranking
 -------
 
-In absense of advanced signals (e.g. pagerank on symbol references),
+In absence of advanced signals (e.g. PageRank on symbol references),
 ranking options are limited: the following signals could be used for
 ranking
 
@@ -172,7 +173,7 @@ ranking
    * closeness to matches for other atoms
    * quality of match: does match boundary coincide with a word boundary?
    * file latest update time
-   * filename lengh
+   * filename length
    * tokenizer ranking: does a match fall comment or string literal?
    * symbol ranking: it the match a symbol definition?
 
@@ -244,6 +245,12 @@ interpreted as regular expressions, otherwise they are used for grouping
     (abc def) => and[substring:"abc" substring:"def"]
     (abc\ def) => regexp:"(abc def)"
 
+Parenthesized field expressions are treated as grouping even without spaces,
+so field modifiers still apply:
+
+    (sym:foo) => Symbol:"foo"
+    (file:java) => Substring_file:"java"
+
 there is an implicit "AND" between elements of a parenthesized list.
 There is an "OR" operator, which has lower priority than the implicit
 "AND":
@@ -278,7 +285,7 @@ would also render the search results. The process is as follows:
     (AND original-query repo:REPO (OR "branch:visible-1" "branch:visible-2" .. ))
 
    * The search service returns the search results, leaving it to
-     gitiles to render them. Gitiles can apply any further filtering
+     Gitiles to render them. Gitiles can apply any further filtering
      as necessary.
 
 
@@ -290,7 +297,7 @@ system also crawls repositories and (re)indexes them. Since the system
 is designed to run on a single machine, we provide a service
 management tool, with the following responsibilities:
 
-   * Poll git hosting sites (eg. github.com, googlesource.com), to fetch new updates
+   * Poll Git hosting sites (eg. github.com, googlesource.com), to fetch new updates
    * Reindex any changed repositories
    * Run the webserver; and restart if it goes down for any reason
    * Delete old webserver logs
@@ -307,15 +314,15 @@ Since the UI is unauthenticated, there are no authentication secrets to steal.
 
 Since the code is public, there is no sensitive code to steal.
 
-This leaves us with the following senstive data:
+This leaves us with the following sensitive data:
 
-   * Credentials for accesssing git repostitories (eg. github access token)
+   * Credentials for accessing Git repositories (eg. GitHub access token)
    * TLS server certificates
    * Query logs
 
 The system handles the following untrusted data:
 
-   * code in git repositories
+   * code in Git repositories
    * search queries
 
 Since 'zoekt' itself is written in Go, it does not have memory

@@ -1,11 +1,11 @@
 package index
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,13 +16,27 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"github.com/prometheus/client_golang/prometheus/testutil"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/sourcegraph/zoekt"
+	"github.com/sourcegraph/zoekt/internal/testutil"
 )
 
 var update = flag.Bool("update", false, "update golden file")
+
+func TestOptionsSetDefaultsUsesRepositoryPaths(t *testing.T) {
+	opts := Options{
+		RepositoryDescription: zoekt.Repository{
+			URL: "https://github.com/sourcegraph/zoekt",
+		},
+	}
+	opts.SetDefaults()
+
+	if got, want := opts.RepositoryDescription.Name, "github.com/sourcegraph/zoekt"; got != want {
+		t.Fatalf("repository name = %q, want %q", got, want)
+	}
+}
 
 // ensure we don't regress on how we build v16
 func TestBuildv16(t *testing.T) {
@@ -223,11 +237,7 @@ func TestIncrementalSkipIndexing(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	flag.Parse()
-	if !testing.Verbose() {
-		log.SetOutput(io.Discard)
-	}
-	os.Exit(m.Run())
+	testutil.Main(m)
 }
 
 func TestDontCountContentOfSkippedFiles(t *testing.T) {
@@ -292,6 +302,220 @@ func TestPartialSuccess(t *testing.T) {
 	}
 }
 
+func TestBuilderFinishPublication(t *testing.T) {
+	for _, tt := range []struct {
+		storage   string
+		failShard int // -1 means success
+	}{
+		{"simple", -1}, {"simple", 1}, {"simple", 0},
+		{"compound", -1}, {"compound", 1}, {"compound", 0},
+	} {
+		t.Run(fmt.Sprintf("%s/rename_%d", tt.storage, tt.failShard), func(t *testing.T) {
+			dir := t.TempDir()
+			repo := zoekt.Repository{Name: "repo", ID: 1, Branches: []zoekt.RepositoryBranch{{Name: "main", Version: "old"}}}
+			disableCTags := func(o *Options) { o.DisableCTags = true; o.CTagsPath = ""; o.ScipCTagsPath = ""; o.ShardMerging = true }
+			if tt.storage == "compound" {
+				createTestCompoundShard(t, dir, []zoekt.Repository{repo, {Name: "neighbor", ID: 2}}, disableCTags)
+			} else {
+				createTestShard(t, dir, repo, 3, disableCTags)
+			}
+			opts := Options{IndexDir: dir, RepositoryDescription: repo, DisableCTags: true, ShardMerging: true, Parallelism: 1, ShardMax: 1}
+			opts.SetDefaults()
+			oldShards := opts.FindAllShards()
+			oldFiles := make(map[string][]byte)
+			for _, shard := range oldShards {
+				repos, _, err := ReadMetadataPathAlive(shard)
+				require.NoError(t, err)
+				// Stale sidecars must not hide reintroduced files after replacement.
+				repos[0].FileTombstones = map[string]struct{}{"replacement-0": {}, "replacement-1": {}}
+				var metadata any = repos[0]
+				if tt.storage == "compound" {
+					metadata = repos
+				}
+				tmp, final, err := JsonMarshalRepoMetaTemp(shard, metadata)
+				require.NoError(t, err)
+				require.NoError(t, os.Rename(tmp, final))
+				for _, path := range []string{shard, final} {
+					oldFiles[path], err = os.ReadFile(path)
+					require.NoError(t, err)
+				}
+			}
+
+			opts.RepositoryDescription.Branches = []zoekt.RepositoryBranch{{Name: "main", Version: "new"}}
+			b, err := NewBuilder(opts)
+			require.NoError(t, err)
+			for i := range 2 {
+				require.NoError(t, b.Add(Document{Name: fmt.Sprintf("replacement-%d", i), Content: []byte("replacement contents"), Branches: []string{"main"}}))
+			}
+			require.Len(t, b.finishedShards, 2)
+			newFiles := make(map[string][]byte)
+			var missing string
+			for tmp, final := range b.finishedShards {
+				newFiles[final], err = os.ReadFile(tmp)
+				require.NoError(t, err)
+				if final == opts.shardName(tt.failShard) {
+					missing = tmp
+					require.NoError(t, os.Remove(tmp))
+				}
+			}
+
+			err = b.Finish()
+			if tt.failShard >= 0 {
+				var linkErr *os.LinkError
+				if !errors.As(err, &linkErr) || linkErr.Op != "rename" || linkErr.Old != missing || linkErr.New != opts.shardName(tt.failShard) || !os.IsNotExist(err) {
+					t.Errorf("Finish returned %v, want the rename error for shard %d", err, tt.failShard)
+				}
+				if opts.IncrementalSkipIndexing() {
+					t.Error("failed publication looks current")
+				}
+			} else if err != nil {
+				t.Errorf("Finish returned %v, want successful publication", err)
+			}
+			if got := b.Finish(); got != err {
+				t.Errorf("second Finish returned %v, want %v", got, err)
+			}
+			staged, globErr := filepath.Glob(filepath.Join(dir, "*.tmp"))
+			require.NoError(t, globErr)
+			if len(staged) != 0 || len(b.finishedShards) != 0 {
+				t.Errorf("staged artifacts remain: %v, %v", staged, b.finishedShards)
+			}
+
+			for final, want := range newFiles {
+				published := tt.failShard < 0 || (tt.storage == "simple" && tt.failShard == 0 && final == opts.shardName(1))
+				if published {
+					got, readErr := os.ReadFile(final)
+					if readErr != nil || !bytes.Equal(got, want) {
+						t.Errorf("published shard %s differs from staged data: %v", final, readErr)
+					}
+					if _, statErr := os.Stat(final + ".meta"); !os.IsNotExist(statErr) {
+						t.Errorf("published shard %s retains stale sidecar: %v", final, statErr)
+					}
+					delete(oldFiles, final)
+					delete(oldFiles, final+".meta")
+				} else if tt.storage == "compound" {
+					if _, statErr := os.Stat(final); !os.IsNotExist(statErr) {
+						t.Errorf("new shard %s remains after failed compound conversion: %v", final, statErr)
+					}
+				}
+			}
+			if tt.storage == "compound" && tt.failShard < 0 {
+				repos, _, readErr := ReadMetadataPathAlive(oldShards[0])
+				if readErr != nil || len(repos) != 1 || repos[0].ID != 2 {
+					t.Errorf("compound retirement changed neighboring repository: %+v, %v", repos, readErr)
+				}
+			} else {
+				for path, want := range oldFiles {
+					got, readErr := os.ReadFile(path)
+					if tt.failShard < 0 {
+						if !os.IsNotExist(readErr) {
+							t.Errorf("stale shard file %s remains: %v", path, readErr)
+						}
+					} else if readErr != nil || !bytes.Equal(got, want) {
+						t.Errorf("unpublished shard file %s changed: %v", path, readErr)
+					}
+				}
+			}
+			// A smaller retry must discover and retire all remaining simple shards.
+			createTestShard(t, dir, opts.RepositoryDescription, 1, disableCTags)
+			shards, globErr := filepath.Glob(filepath.Join(dir, "repo_*.zoekt"))
+			require.NoError(t, globErr)
+			if diff := cmp.Diff([]string{opts.shardName(0)}, shards); diff != "" {
+				t.Errorf("retry left stale shards (-want +got):\n%s", diff)
+			}
+			if tt.storage == "compound" {
+				repos, _, readErr := ReadMetadataPathAlive(oldShards[0])
+				if readErr != nil || len(repos) != 1 || repos[0].ID != 2 {
+					t.Errorf("retry changed neighboring repository: %+v, %v", repos, readErr)
+				}
+			}
+		})
+	}
+}
+
+func TestBuilderFinishDeltaPublicationFailure(t *testing.T) {
+	dir := t.TempDir()
+	repo := zoekt.Repository{Name: "repo", ID: 1, Branches: []zoekt.RepositoryBranch{{Name: "main", Version: "old"}}}
+	oldShards := createTestShard(t, dir, repo, 2, func(o *Options) { o.DisableCTags = true; o.CTagsPath = ""; o.ScipCTagsPath = "" })
+	oldFiles := make(map[string][]byte)
+	for _, shard := range oldShards {
+		var err error
+		oldFiles[shard], err = os.ReadFile(shard)
+		require.NoError(t, err)
+	}
+	repo.Branches = []zoekt.RepositoryBranch{{Name: "main", Version: "new"}}
+	opts := Options{IndexDir: dir, RepositoryDescription: repo, DisableCTags: true, IsDelta: true, Parallelism: 1, ShardMax: 1}
+	opts.SetDefaults()
+	b, err := NewBuilder(opts)
+	require.NoError(t, err)
+	b.MarkFileAsChangedOrRemoved("0")
+	for i := range 2 {
+		require.NoError(t, b.AddFile(fmt.Sprintf("replacement-%d", i), []byte("replacement contents")))
+	}
+	var missing string
+	for tmp, final := range b.finishedShards {
+		if final == opts.shardName(len(oldShards)) {
+			missing = tmp
+			require.NoError(t, os.Remove(tmp))
+		}
+	}
+	require.NotEmpty(t, missing)
+	err = b.Finish()
+	var linkErr *os.LinkError
+	if !errors.As(err, &linkErr) || linkErr.Op != "rename" || linkErr.Old != missing || !os.IsNotExist(err) {
+		t.Errorf("Finish returned %v, want the missing delta shard's rename error", err)
+	}
+	for path, want := range oldFiles {
+		got, readErr := os.ReadFile(path)
+		if readErr != nil || !bytes.Equal(got, want) {
+			t.Errorf("prior shard file %s changed: %v", path, readErr)
+		}
+		if _, statErr := os.Stat(path + ".meta"); !os.IsNotExist(statErr) {
+			t.Errorf("delta metadata published before data: %s, %v", path, statErr)
+		}
+	}
+	if got := b.Finish(); got != err {
+		t.Errorf("second Finish returned %v, want %v", got, err)
+	}
+}
+
+func TestBuilderAbort(t *testing.T) {
+	for _, parallelism := range []int{1, 2} {
+		for _, shardMax := range []int{1, 1024} {
+			t.Run(fmt.Sprintf("parallelism=%d/shardMax=%d", parallelism, shardMax), func(t *testing.T) {
+				dir := t.TempDir()
+				b, err := NewBuilder(Options{
+					IndexDir:              dir,
+					RepositoryDescription: zoekt.Repository{Name: "repo"},
+					DisableCTags:          true,
+					Parallelism:           parallelism,
+					ShardMax:              shardMax,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := b.AddFile("a.txt", []byte("hello\n")); err != nil {
+					t.Fatal(err)
+				}
+				b.Abort()
+				b.Abort()
+				if err := b.AddFile("b.txt", []byte("world\n")); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Finish(); err != nil {
+					t.Fatal(err)
+				}
+				files, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(files) != 0 {
+					t.Fatalf("Abort left files: %v", files)
+				}
+			})
+		}
+	}
+}
+
 // Tests that we skip looping over repos in compound shards when we know that
 // the repository we are looking for is not in the shard.
 func TestSkipCompoundShards(t *testing.T) {
@@ -327,7 +551,7 @@ func TestSkipCompoundShards(t *testing.T) {
 	require.Empty(t, shard)
 
 	// Check if the "skipped" counter was incremented
-	skippedCount := int(testutil.ToFloat64(metricCompoundShardLookups.WithLabelValues("skipped")))
+	skippedCount := int(promtestutil.ToFloat64(metricCompoundShardLookups.WithLabelValues("skipped")))
 	require.Equal(t, wantSkippedCount, skippedCount)
 }
 
@@ -614,7 +838,6 @@ func TestBuilder_DeltaShardsBuildsShouldErrorOnIndexOptionsMismatch(t *testing.T
 			options: func(options *Options) { options.LargeFiles = []string{"-large_file", "*.md", "-large_file", "*.yaml"} },
 		},
 	} {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			indexDir := t.TempDir()
@@ -714,7 +937,6 @@ func TestBuilder_DeltaShardsMetadataInOlderShards(t *testing.T) {
 			},
 		},
 	} {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			indexDir := t.TempDir()
@@ -752,7 +974,7 @@ func TestBuilder_DeltaShardsMetadataInOlderShards(t *testing.T) {
 
 				diffOptions := []cmp.Option{
 					cmpopts.IgnoreUnexported(zoekt.Repository{}),
-					cmpopts.IgnoreFields(zoekt.Repository{}, "IndexOptions"),
+					cmpopts.IgnoreFields(zoekt.Repository{}, "IndexOptions", "SkippedFiles"),
 					cmpopts.EquateEmpty(),
 				}
 
@@ -859,7 +1081,7 @@ func TestFindRepositoryMetadata(t *testing.T) {
 			// check outcome
 			compareOptions := []cmp.Option{
 				cmpopts.IgnoreUnexported(zoekt.Repository{}),
-				cmpopts.IgnoreFields(zoekt.Repository{}, "IndexOptions"),
+				cmpopts.IgnoreFields(zoekt.Repository{}, "IndexOptions", "SkippedFiles"),
 				cmpopts.EquateEmpty(),
 			}
 
@@ -983,6 +1205,12 @@ func TestIgnoreSizeMax(t *testing.T) {
 		expected   bool
 	}{
 		{
+			name:       "star does not match across directories",
+			largeFiles: []string{"dir/*.md"},
+			filePaths:  []string{"dir/sub/file.md"},
+			expected:   false,
+		},
+		{
 			name:       "empty pattern does nothing",
 			largeFiles: []string{""},
 			filePaths:  []string{"F0"},
@@ -1070,6 +1298,26 @@ func TestIgnoreSizeMax(t *testing.T) {
 	}
 }
 
+func TestSkipTooLarge(t *testing.T) {
+	o := Options{SizeMax: 10, LargeFiles: []string{"*.bin"}}
+	for _, test := range []struct {
+		name string
+		size int64
+		want bool
+	}{
+		{"a.txt", 10, false},
+		{"a.txt", 11, true},
+		{"a.bin", 11, false},
+		{"a.bin", math.MaxInt32, false},
+		// LargeFiles does not lift the 2 GiB cap.
+		{"a.bin", math.MaxInt32 + 1, true},
+	} {
+		if got := o.SkipTooLarge(test.name, test.size); got != test.want {
+			t.Errorf("SkipTooLarge(%q, %d) = %v, want %v", test.name, test.size, got, test.want)
+		}
+	}
+}
+
 type filerankCase struct {
 	name string
 	docs []*Document
@@ -1084,14 +1332,17 @@ func testFileRankAspect(t *testing.T, c filerankCase) {
 
 	got := make([]*Document, len(c.docs))
 	copy(got, c.docs)
+	for _, d := range got {
+		DetermineFileCategory(d)
+	}
 	sortDocuments(got)
 
 	print := func(ds []*Document) string {
-		r := ""
+		var r strings.Builder
 		for _, d := range ds {
-			r += fmt.Sprintf("%v, ", d)
+			fmt.Fprintf(&r, "%v, ", d)
 		}
-		return r
+		return r.String()
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got docs [%v], want [%v]", print(got), print(want))
@@ -1167,6 +1418,51 @@ func TestFileRank(t *testing.T) {
 	}
 }
 
+func TestRankGeneratedTestKeepsGeneratedPenalty(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		trigramMax int
+		wantSkip   SkipReason
+	}{
+		{name: "indexed"},
+		{name: "too many trigrams", trigramMax: 1, wantSkip: SkipReasonTooManyTrigrams},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := NewBuilder(Options{
+				IndexDir:              t.TempDir(),
+				DisableCTags:          true,
+				TrigramMax:            tc.trigramMax,
+				RepositoryDescription: zoekt.Repository{Name: "repo"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Add(Document{
+				Name:    "vendor/mock_test.go",
+				Content: []byte("// Code generated by mockgen. DO NOT EDIT.\npackage mock"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			doc := b.todo[0]
+			if doc.SkipReason != tc.wantSkip {
+				t.Fatalf("skip reason = %v, want %v", doc.SkipReason, tc.wantSkip)
+			}
+			if tc.wantSkip != SkipReasonNone && doc.Content != nil {
+				t.Fatal("skipped content was not discarded")
+			}
+			if doc.Category != FileCategoryTest {
+				t.Fatalf("category = %v, want test", doc.Category)
+			}
+			if got := rank(doc, 0)[1:4]; !reflect.DeepEqual(got, []float64{1, 1, 1}) {
+				t.Fatalf("generated/vendor/test penalties = %v, want [1 1 1]", got)
+			}
+			if err := b.Finish(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestOptions_shardName(t *testing.T) {
 	opts := Options{
 		IndexDir: "/data",
@@ -1178,12 +1474,12 @@ func TestOptions_shardName(t *testing.T) {
 	}
 
 	t.Setenv("WORKSPACES_API_URL", "")
-	if got, want := opts.shardNameVersion(16, 0), "/data/a%2Fb_v16.00000.zoekt"; got != want {
+	if got, want := opts.shardNameVersion(16, 0), filepath.Join("/data", "a%2Fb_v16.00000.zoekt"); got != want {
 		t.Fatalf("expected shard name to be repo name based:\ngot:  %q\nwant: %q", got, want)
 	}
 
 	t.Setenv("WORKSPACES_API_URL", "http://example.com")
-	if got, want := opts.shardNameVersion(16, 0), "/data/000000123_000000456_v16.00000.zoekt"; got != want {
+	if got, want := opts.shardNameVersion(16, 0), filepath.Join("/data", "000000123_000000456_v16.00000.zoekt"); got != want {
 		t.Fatalf("expected shard name to be ID based:\ngot:  %q\nwant: %q", got, want)
 	}
 
@@ -1195,7 +1491,7 @@ func TestOptions_shardName(t *testing.T) {
 			Name: "a/b",
 		},
 	}
-	if got, want := opts.shardNameVersion(16, 0), "/data/000000000_000000000_v16.00000.zoekt"; got != want {
+	if got, want := opts.shardNameVersion(16, 0), filepath.Join("/data", "000000000_000000000_v16.00000.zoekt"); got != want {
 		t.Fatalf("expected shard name to be with no tenant:\ngot:  %q\nwant: %q", got, want)
 	}
 }

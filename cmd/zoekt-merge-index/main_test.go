@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"io"
-	"os"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -12,6 +10,7 @@ import (
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
+	"github.com/sourcegraph/zoekt/internal/testutil"
 	"github.com/sourcegraph/zoekt/query"
 	"github.com/sourcegraph/zoekt/search"
 )
@@ -21,8 +20,7 @@ func TestMerge(t *testing.T) {
 	require.NoError(t, err)
 	sort.Strings(v16Shards)
 
-	testShards, err := copyTestShards(t.TempDir(), v16Shards)
-	require.NoError(t, err)
+	testShards := testutil.CopyFiles(t, t.TempDir(), v16Shards...)
 	t.Log(testShards)
 
 	dir := t.TempDir()
@@ -54,8 +52,7 @@ func TestExplode(t *testing.T) {
 	require.NoError(t, err)
 	sort.Strings(v16Shards)
 
-	testShards, err := copyTestShards(t.TempDir(), v16Shards)
-	require.NoError(t, err)
+	testShards := testutil.CopyFiles(t, t.TempDir(), v16Shards...)
 	t.Log(testShards)
 
 	dir := t.TempDir()
@@ -117,32 +114,47 @@ func TestExplode(t *testing.T) {
 	}
 }
 
-func copyTestShards(dstDir string, srcShards []string) ([]string, error) {
-	var tmpShards []string
-	for _, s := range srcShards {
-		dst := filepath.Join(dstDir, filepath.Base(s))
-		tmpShards = append(tmpShards, dst)
-		if err := copyFile(s, dst); err != nil {
-			return nil, err
+// Merging the same repositories again yields the same compound shard name. The
+// metadata sidecar of an earlier compound shard with that name, in which the
+// repositories were tombstoned after being reindexed, must not hide them.
+func TestMergeReplacesStaleMetadata(t *testing.T) {
+	dir := t.TempDir()
+	build := func() []string {
+		var shards []string
+		for id, name := range map[uint32]string{1: "repoA", 2: "repoB"} {
+			opts := index.Options{
+				IndexDir:              dir,
+				RepositoryDescription: zoekt.Repository{ID: id, Name: name},
+				DisableCTags:          true,
+				ShardMerging:          true,
+			}
+			b, err := index.NewBuilder(opts)
+			require.NoError(t, err)
+			require.NoError(t, b.AddFile("f.txt", []byte("needle "+name)))
+			require.NoError(t, b.Finish())
+			shards = append(shards, opts.FindAllShards()...)
 		}
+		sort.Strings(shards)
+		return shards
 	}
-	return tmpShards, nil
-}
 
-func copyFile(src, dst string) (err error) {
-	s, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
+	first, err := merge(dir, build())
+	require.NoError(t, err)
+	// Both repositories are reindexed (e.g. after an index format upgrade) into
+	// simple shards, which tombstones them in the compound shard.
+	shards := build()
+	alive, _, err := index.ReadMetadataPathAlive(first)
+	require.NoError(t, err)
+	require.Empty(t, alive)
 
-	d, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(d, s); err != nil {
-		d.Close()
-		return err
-	}
-	return d.Close()
+	second, err := merge(dir, shards)
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+
+	ss, err := search.NewDirectorySearcher(dir)
+	require.NoError(t, err)
+	defer ss.Close()
+	result, err := ss.Search(context.Background(), &query.Substring{Pattern: "needle"}, &zoekt.SearchOptions{})
+	require.NoError(t, err)
+	require.Len(t, result.Files, 2, "repositories in the new compound shard are tombstoned")
 }

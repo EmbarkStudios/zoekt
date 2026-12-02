@@ -20,7 +20,8 @@ import (
 	"crypto/sha1"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -29,16 +30,16 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/bmatcuk/doublestar"
-	"github.com/dustin/go-humanize"
-	"github.com/go-enry/go-enry/v2"
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/rs/xid"
+
 	"maps"
 
 	"github.com/sourcegraph/zoekt"
@@ -58,6 +59,9 @@ type Branch struct {
 type Options struct {
 	// IndexDir is a directory that holds *.zoekt index files.
 	IndexDir string
+
+	// ShardPrefixOverride sets the prefix for shards name
+	ShardPrefixOverride string
 
 	// SizeMax is the maximum file size
 	SizeMax int
@@ -87,13 +91,15 @@ type Options struct {
 	// Same as CTagsPath but for scip-ctags
 	ScipCTagsPath string
 
-	// If set, ctags must succeed.
+	// If set, ctags binaries must be available and non-timeout parser errors
+	// fail indexing. Per-file parsing timeouts are skipped.
 	CTagsMustSucceed bool
 
 	// LargeFiles is a slice of glob patterns, including ** for any number
 	// of directories, where matching file paths should be indexed
-	// regardless of their size. The full pattern syntax is here:
-	// https://github.com/bmatcuk/doublestar/tree/v1#patterns.
+	// regardless of their size. Paths and patterns always use forward slashes
+	// as separators. The full pattern syntax is here:
+	// https://github.com/bmatcuk/doublestar/tree/v4#patterns.
 	LargeFiles []string
 
 	// IsDelta is true if this run contains only the changed documents since the
@@ -188,6 +194,7 @@ func (o *Options) Flags(fs *flag.FlagSet) {
 	fs.IntVar(&o.ShardMax, "shard_limit", x.ShardMax, "maximum corpus size for a shard")
 	fs.IntVar(&o.Parallelism, "parallelism", x.Parallelism, "maximum number of parallel indexing processes.")
 	fs.StringVar(&o.IndexDir, "index", x.IndexDir, "directory for search indices")
+	fs.StringVar(&o.ShardPrefixOverride, "shard_prefix_override", x.ShardPrefixOverride, "prefix for shard name")
 	fs.BoolVar(&o.CTagsMustSucceed, "require_ctags", x.CTagsMustSucceed, "If set, ctags calls must succeed.")
 	fs.Var(largeFilesFlag{o}, "large_file", "A glob pattern where matching files are to be index regardless of their size. You can add multiple patterns by setting this more than once.")
 
@@ -218,6 +225,10 @@ func (o *Options) Args() []string {
 
 	if o.IndexDir != "" {
 		args = append(args, "-index", o.IndexDir)
+	}
+
+	if o.ShardPrefixOverride != "" {
+		args = append(args, "-shard_prefix_override", o.ShardPrefixOverride)
 	}
 
 	if o.CTagsMustSucceed {
@@ -273,6 +284,11 @@ type Builder struct {
 	id string
 
 	finishCalled bool
+
+	// postingsPool reuses postingsBuilder instances across shard builds,
+	// retaining their map and slice allocations to avoid repeated
+	// memclr/madvise overhead.
+	postingsPool sync.Pool
 }
 
 type finishedShard struct {
@@ -329,7 +345,7 @@ func (o *Options) SetDefaults() {
 	if o.RepositoryDescription.Name == "" && o.RepositoryDescription.URL != "" {
 		parsed, _ := url.Parse(o.RepositoryDescription.URL)
 		if parsed != nil {
-			o.RepositoryDescription.Name = filepath.Join(parsed.Host, parsed.Path)
+			o.RepositoryDescription.Name = path.Join(parsed.Host, parsed.Path)
 		}
 	}
 }
@@ -340,14 +356,16 @@ func (o *Options) shardName(n int) string {
 }
 
 func (o *Options) shardNameVersion(version, n int) string {
-	var prefix string
+	prefix := o.ShardPrefixOverride // ShardPrefixOverride takes precedence to support custom shard naming strategies
 
-	// Sourcegraph specific: We use IDs in shard names on multi-tenant
-	// instances to prevent conflicts.
-	if tenant.UseIDBasedShardNames() {
-		prefix = fmt.Sprintf("%09d_%09d", o.RepositoryDescription.TenantID, o.RepositoryDescription.ID)
-	} else {
-		prefix = o.RepositoryDescription.Name
+	if prefix == "" {
+		// Sourcegraph specific: We use IDs in shard names on multi-tenant
+		// instances to prevent conflicts.
+		if tenant.UseIDBasedShardNames() {
+			prefix = fmt.Sprintf("%09d_%09d", o.RepositoryDescription.TenantID, o.RepositoryDescription.ID)
+		} else {
+			prefix = o.RepositoryDescription.Name
+		}
 	}
 
 	return shardName(o.IndexDir, prefix, version, n)
@@ -429,7 +447,7 @@ func (o *Options) IndexState() (IndexState, string) {
 	if updated, err := repo.MergeMutable(&o.RepositoryDescription); err != nil {
 		// non-nil err means we are trying to update an immutable field =>
 		// reindex content.
-		log.Printf("warn: immutable field changed, requires re-index: %s", err)
+		slog.Warn("immutable field changed, requires re-index", "error", err)
 		return IndexStateContent, fn
 	} else if updated {
 		return IndexStateMeta, fn
@@ -482,7 +500,7 @@ func (o *Options) findShard() string {
 }
 
 func (o *Options) findCompoundShard() string {
-	compoundShards, err := filepath.Glob(path.Join(o.IndexDir, "compound-*.zoekt"))
+	compoundShards, err := filepath.Glob(filepath.Join(o.IndexDir, "compound-*.zoekt"))
 	if err != nil {
 		return ""
 	}
@@ -521,11 +539,11 @@ func (o *Options) FindAllShards() []string {
 // IgnoreSizeMax determines whether the max size should be ignored.
 func (o *Options) IgnoreSizeMax(name string) bool {
 	// A pattern match will override preceding pattern matches.
-	for i := len(o.LargeFiles) - 1; i >= 0; i-- {
-		pattern := strings.TrimSpace(o.LargeFiles[i])
+	for _, v := range slices.Backward(o.LargeFiles) {
+		pattern := strings.TrimSpace(v)
 		negated, validatedPattern := checkIsNegatePattern(pattern)
 
-		if m, _ := doublestar.PathMatch(validatedPattern, name); m {
+		if m, _ := doublestar.Match(validatedPattern, filepath.ToSlash(name)); m {
 			if negated {
 				return false
 			} else {
@@ -535,6 +553,17 @@ func (o *Options) IgnoreSizeMax(name string) bool {
 	}
 
 	return false
+}
+
+// SkipTooLarge reports whether a document of the given size should be
+// skipped as too large. Documents over math.MaxInt32 bytes are always skipped,
+// even when LargeFiles matches: shards store sizes and offsets as uint32, and
+// we would otherwise read the whole document into memory.
+func (o *Options) SkipTooLarge(name string, size int64) bool {
+	if size > math.MaxInt32 {
+		return true
+	}
+	return size > int64(o.SizeMax) && !o.IgnoreSizeMax(name)
 }
 
 func checkIsNegatePattern(pattern string) (bool, string) {
@@ -606,7 +635,7 @@ func (b *Builder) Add(doc Document) error {
 	}
 
 	allowLargeFile := b.opts.IgnoreSizeMax(doc.Name)
-	if len(doc.Content) > b.opts.SizeMax && !allowLargeFile {
+	if b.opts.SkipTooLarge(doc.Name, int64(len(doc.Content))) {
 		// We could pass the document on to the shardbuilder, but if
 		// we pass through a part of the source tree with binary/large
 		// files, the corresponding shard would be mostly empty, so
@@ -616,7 +645,14 @@ func (b *Builder) Add(doc Document) error {
 		doc.SkipReason = skip
 	}
 
-	b.todo = append(b.todo, &doc)
+	// Pre-compute file category and language while content is still
+	// available, before content is dropped for skipped documents.
+	if b.opts.DisableFileClassification {
+		setUnclassifiedCategory(&doc)
+	} else {
+		DetermineFileCategory(&doc)
+		DetermineLanguageIfUnknown(&doc)
+	}
 
 	if doc.SkipReason == SkipReasonNone {
 		b.size += len(doc.Name) + len(doc.Content)
@@ -626,6 +662,8 @@ func (b *Builder) Add(doc Document) error {
 		// shard size limit, so otherwise we might buffer too much data in memory before flushing.
 		doc.Content = nil
 	}
+
+	b.todo = append(b.todo, &doc)
 
 	if b.size > b.opts.ShardMax {
 		return b.flush()
@@ -642,10 +680,27 @@ func (b *Builder) MarkFileAsChangedOrRemoved(path string) {
 	b.opts.changedOrRemovedFiles = append(b.opts.changedOrRemovedFiles, path)
 }
 
+// Abort discards buffered documents, waits for shard builds to complete, and
+// removes their temporary files without publishing them or changing the old index.
+// After Abort, Add and Finish do no further work. It is safe to call Abort
+// multiple times, including after Finish.
+func (b *Builder) Abort() {
+	b.finishCalled = true
+	b.todo = nil
+	b.building.Wait()
+	for tmp := range b.finishedShards {
+		if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+			slog.Warn("removing temporary shard after abort failed", "shard", tmp, "error", err)
+		}
+	}
+	b.finishedShards = nil
+}
+
 // Finish creates a last shard from the buffered documents, and clears
-// stale shards from previous runs. This should always be called, also
-// in failure cases, to ensure cleanup.
+// stale shards from previous runs. Either Finish or Abort must be called to
+// ensure cleanup. Use Abort if input could not be read completely.
 //
+// A failed publication can leave a mix of old and new shards until a retry.
 // It is safe to call Finish() multiple times.
 func (b *Builder) Finish() error {
 	if b.finishCalled {
@@ -658,11 +713,7 @@ func (b *Builder) Finish() error {
 	b.building.Wait()
 
 	if b.buildError != nil {
-		for tmp := range b.finishedShards {
-			log.Printf("Builder.Finish %s", tmp)
-			os.Remove(tmp)
-		}
-		b.finishedShards = map[string]string{}
+		b.Abort()
 		return b.buildError
 	}
 
@@ -717,6 +768,14 @@ func (b *Builder) Finish() error {
 				}
 			}
 
+			if len(repository.FileTombstones) > 0 {
+				filteredTombstones, err := filterShardFileTombstones(shard, repository.FileTombstones)
+				if err != nil {
+					return fmt.Errorf("filtering file tombstones for shard %q: %w", shard, err)
+				}
+				repository.FileTombstones = filteredTombstones
+			}
+
 			repository.Branches = b.opts.RepositoryDescription.Branches
 
 			repository.LatestCommitDate = b.opts.RepositoryDescription.LatestCommitDate
@@ -754,6 +813,13 @@ func (b *Builder) Finish() error {
 			paths, err := IndexFilePaths(name)
 			if err != nil {
 				b.buildError = fmt.Errorf("failed to find old paths for %s: %w", name, err)
+				for tmp := range artifactPaths {
+					if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+						slog.Warn("removing incomplete shard artifact failed", "path", tmp, "error", err)
+					}
+				}
+				b.finishedShards = map[string]string{}
+				return b.buildError
 			}
 			for _, p := range paths {
 				toDelete[p] = struct{}{}
@@ -761,16 +827,75 @@ func (b *Builder) Finish() error {
 		}
 	}
 
+	type publicationArtifact struct {
+		finishedShard
+		isMeta, isShardZero bool
+		shardNum            int
+	}
+	artifacts := make([]publicationArtifact, 0, len(artifactPaths))
 	for tmp, final := range artifactPaths {
-		if err := os.Rename(tmp, final); err != nil {
-			b.buildError = err
-			continue
+		name := strings.TrimSuffix(final, ".meta")
+		isMeta := name != final
+		name = strings.TrimSuffix(name, ".zoekt")
+		shardNum, err := strconv.Atoi(name[strings.LastIndexByte(name, '.')+1:])
+		if err != nil {
+			// Compound shard names need not have a shard number.
+			shardNum = 0
 		}
+		artifacts = append(artifacts, publicationArtifact{finishedShard{tmp, final}, isMeta, shardNum == 0, shardNum})
+	}
+	// Publish data before metadata, ascending with shard zero last for discovery and indexing decisions.
+	sort.Slice(artifacts, func(i, j int) bool {
+		a, b := artifacts[i], artifacts[j]
+		if a.isMeta != b.isMeta {
+			return !a.isMeta
+		}
+		if a.isShardZero != b.isShardZero {
+			return !a.isShardZero
+		}
+		return a.shardNum < b.shardNum
+	})
 
-		delete(toDelete, final)
+	hadShardZero := len(oldShards) > 0 && oldShards[0] == b.opts.shardName(0)
+	renamed := 0
+	for _, artifact := range artifacts {
+		if err := os.Rename(artifact.temp, artifact.final); err != nil {
+			b.buildError = err
+			break
+		}
+		renamed++
+		delete(toDelete, artifact.final)
+		if !artifact.isMeta {
+			// The old sidecar overrides embedded metadata. Remove it only
+			// after replacing its shard, even if a later rename fails.
+			meta := artifact.final + ".meta"
+			if err := os.Remove(meta); err != nil && !os.IsNotExist(err) {
+				b.buildError = err
+				break
+			}
+			delete(toDelete, meta)
+		}
 	}
 
 	b.finishedShards = map[string]string{}
+
+	// Keep un-replaced prior shards live if publication failed. Without a prior
+	// simple shard zero, remove new data too: a smaller retry cannot discover
+	// and retire it. Replacements of an existing simple index are not rolled back.
+	if b.buildError != nil {
+		for i, artifact := range artifacts {
+			paths := []string{artifact.temp, artifact.final}
+			if hadShardZero || i >= renamed || artifact.isMeta {
+				paths = paths[:1]
+			}
+			for _, p := range paths {
+				if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+					slog.Warn("removing incomplete shard artifact failed", "path", p, "error", err)
+				}
+			}
+		}
+		return b.buildError
+	}
 
 	for p := range toDelete {
 		// Don't delete compound shards, set tombstones instead.
@@ -782,7 +907,7 @@ func (b *Builder) Finish() error {
 			b.buildError = err
 			continue
 		}
-		log.Printf("removing old shard file: %s", p)
+		slog.Info("removing old shard file", "shard", p)
 		if err := os.Remove(p); err != nil {
 			b.buildError = err
 		}
@@ -874,29 +999,24 @@ type rankedDoc struct {
 // at query time, because earlier documents receive a boost at query time and
 // have a higher chance of being searched before limits kick in.
 func rank(d *Document, origIdx int) []float64 {
-	return rankClassified(d, origIdx, true)
-}
+	flags := d.rankFlags
 
-// rankClassified is rank; without classify, the go-enry generated, vendored
-// and test signals are zero.
-func rankClassified(d *Document, origIdx int, classify bool) []float64 {
 	skipped := 0.0
 	if d.SkipReason != SkipReasonNone {
 		skipped = 1.0
 	}
-
 	generated := 0.0
-	if classify && enry.IsGenerated(d.Name, d.Content) {
+	if flags.has(fileRankGenerated) {
 		generated = 1.0
 	}
 
 	vendor := 0.0
-	if classify && enry.IsVendor(d.Name) {
+	if flags.has(fileRankVendored) {
 		vendor = 1.0
 	}
 
 	test := 0.0
-	if classify && enry.IsTest(d.Name) {
+	if flags.has(fileRankTest) {
 		test = 1.0
 	}
 
@@ -932,13 +1052,9 @@ func rankClassified(d *Document, origIdx int, classify bool) []float64 {
 }
 
 func sortDocuments(todo []*Document) {
-	sortDocumentsClassified(todo, true)
-}
-
-func sortDocumentsClassified(todo []*Document, classify bool) {
 	rs := make([]rankedDoc, 0, len(todo))
 	for i, t := range todo {
-		rd := rankedDoc{t, rankClassified(t, i, classify)}
+		rd := rankedDoc{t, rank(t, i)}
 		rs = append(rs, rd)
 	}
 	sort.Slice(rs, func(i, j int) bool {
@@ -967,7 +1083,7 @@ func (b *Builder) buildShard(todo []*Document, nextShardNum int) (*finishedShard
 			return nil, err
 		}
 		if err != nil {
-			log.Printf("ignoring universal:%s or scip:%s error: %v", b.opts.CTagsPath, b.opts.ScipCTagsPath, err)
+			slog.Warn("ignoring symbol parsing error", "ctags_path", b.opts.CTagsPath, "scip_ctags_path", b.opts.ScipCTagsPath, "error", err)
 		}
 	}
 
@@ -978,7 +1094,7 @@ func (b *Builder) buildShard(todo []*Document, nextShardNum int) (*finishedShard
 		return nil, err
 	}
 
-	sortDocumentsClassified(todo, !b.opts.DisableFileClassification)
+	sortDocuments(todo)
 
 	for idx, t := range todo {
 		if err := shardBuilder.Add(*t); err != nil {
@@ -990,7 +1106,9 @@ func (b *Builder) buildShard(todo []*Document, nextShardNum int) (*finishedShard
 		}
 	}
 
-	return b.writeShard(name, shardBuilder)
+	result, err := b.writeShard(name, shardBuilder)
+	b.returnPostingsBuilders(shardBuilder)
+	return result, err
 }
 
 // CheckMemoryUsage checks the memory usage of the process and writes a memory profile if the heap usage exceeds the
@@ -1007,20 +1125,41 @@ func (b *Builder) CheckMemoryUsage() {
 	if m.HeapAlloc > b.opts.HeapProfileTriggerBytes && b.heapProfileMu.TryLock() {
 		defer b.heapProfileMu.Unlock()
 
-		log.Printf("writing memory profile, allocated heap: %s", humanize.Bytes(m.HeapAlloc))
+		slog.Info("writing memory profile", "heap_alloc_bytes", m.HeapAlloc)
 		name := filepath.Join(b.opts.IndexDir, fmt.Sprintf("indexmemory.prof.%d", b.heapProfileNum))
 		f, err := os.Create(name)
 		if err != nil {
-			log.Printf("failed to create memory profile file: %v", err)
+			slog.Warn("failed to create memory profile file", "error", err)
 			return
 		}
 
 		err = pprof.WriteHeapProfile(f)
 		if err != nil {
-			log.Printf("failed to write memory profile: %v", err)
+			slog.Warn("failed to write memory profile", "error", err)
 		}
 
 		b.heapProfileNum++
+	}
+}
+
+func (b *Builder) getPostingsBuilder() *postingsBuilder {
+	if pb, ok := b.postingsPool.Get().(*postingsBuilder); ok {
+		pb.reset()
+		return pb
+	}
+	return newPostingsBuilder(b.opts.ShardMax)
+}
+
+// returnPostingsBuilders returns both postings builders from sb to the
+// pool and nils the fields so any subsequent misuse crashes obviously.
+func (b *Builder) returnPostingsBuilders(sb *ShardBuilder) {
+	if sb.contentPostings != nil {
+		b.postingsPool.Put(sb.contentPostings)
+		sb.contentPostings = nil
+	}
+	if sb.namePostings != nil {
+		b.postingsPool.Put(sb.namePostings)
+		sb.namePostings = nil
 	}
 }
 
@@ -1029,9 +1168,12 @@ func (b *Builder) newShardBuilder() (*ShardBuilder, error) {
 	desc.HasSymbols = !b.opts.DisableCTags && b.opts.CTagsPath != ""
 	desc.SubRepoMap = b.opts.SubRepositories
 	desc.IndexOptions = b.opts.GetHash()
+	desc.SkippedFiles = zoekt.SkippedFiles{}
 
-	shardBuilder, err := NewShardBuilder(&desc)
-	if err != nil {
+	content := b.getPostingsBuilder()
+	name := b.getPostingsBuilder()
+	shardBuilder := newShardBuilderWithPostings(content, name)
+	if err := shardBuilder.setRepository(&desc); err != nil {
 		return nil, err
 	}
 	shardBuilder.IndexTime = b.indexTime
@@ -1068,11 +1210,11 @@ func (b *Builder) writeShard(fn string, ib *ShardBuilder) (*finishedShard, error
 		return nil, err
 	}
 
-	log.Printf("finished shard %s: %d index bytes (overhead %3.1f), %d files processed \n",
-		fn,
-		fi.Size(),
-		float64(fi.Size())/float64(ib.ContentSize()+1),
-		ib.NumFiles())
+	slog.Info("finished shard",
+		"shard", fn,
+		"index_bytes", fi.Size(),
+		"overhead", float64(fi.Size())/float64(ib.ContentSize()+1),
+		"files_processed", ib.NumFiles())
 
 	return &finishedShard{f.Name(), fn}, nil
 }
@@ -1095,5 +1237,5 @@ func (e *deltaIndexOptionsMismatchError) Error() string {
 	return fmt.Sprintf("one or more index options for shard %q do not match Builder's index options. These index option updates are incompatible with delta build. New index options: %+v", e.shardName, e.newOptions)
 }
 
-// umask holds the Umask of the current process (set by platform-specific init)
+// umask holds the Umask of the current process
 var umask os.FileMode

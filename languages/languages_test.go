@@ -1,6 +1,7 @@
 package languages
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/go-enry/go-enry/v2"
@@ -72,22 +73,28 @@ fourthpower[x_] := square[square[x]]
 		{path: "file.magik", content: emptyContent, expectedLanguages: []string{"Magik"}},
 		{path: "file.apxc", content: emptyContent, expectedLanguages: []string{"Apex"}},
 		// Check that we classify cls files by content and not just by extension
-		{path: "tex.cls", content: `\DeclareOption*{}`, expectedLanguages: []string{"TeX", "Apex", "ObjectScript", "Visual Basic 6.0", "OpenEdge ABL", "VBA"}},
-		{path: "tex.cls", content: `public class HelloWorld {`, expectedLanguages: []string{"Apex", "Visual Basic 6.0", "TeX", "OpenEdge ABL", "ObjectScript", "VBA"}},
+		{path: "command.cls", content: `\DeclareOption*{}`, expectedLanguages: []string{"TeX"}},
+		{path: "comment.CLS", content: "% TeX class", expectedLanguages: []string{"TeX"}},
+		{path: "apex.cls", content: `public class HelloWorld {`, expectedLanguages: []string{"Apex"}},
+		{path: "whitespace.cls", content: ` \DeclareOption*{}`, expectedLanguages: []string{"Apex"}},
+		{path: "later_comment.cls", content: "class Example {}\n% comment", expectedLanguages: []string{"Apex"}},
 	}
 
 	for _, testCase := range testCases {
-		var getContent func() ([]byte, error)
-		if testCase.content != "" {
-			getContent = func() ([]byte, error) { return []byte(testCase.content), nil }
-		}
-		gotLanguages, err := GetLanguages(testCase.path, getContent)
-		require.NoError(t, err)
-		if testCase.compareFirstOnly {
-			require.Equal(t, testCase.expectedLanguages, gotLanguages[0:1])
-			continue
-		}
-		require.Equal(t, testCase.expectedLanguages, gotLanguages)
+		t.Run(testCase.path, func(t *testing.T) {
+			var getContent func() ([]byte, error)
+			if testCase.content != "" {
+				getContent = func() ([]byte, error) { return []byte(testCase.content), nil }
+			}
+
+			gotLanguages, err := GetLanguages(testCase.path, getContent)
+			require.NoError(t, err)
+			if testCase.compareFirstOnly {
+				require.Equal(t, testCase.expectedLanguages, gotLanguages[0:1])
+				return
+			}
+			require.Equal(t, testCase.expectedLanguages, gotLanguages)
+		})
 	}
 
 	rapid.Check(t, func(t *rapid.T) {
@@ -171,6 +178,18 @@ func TestGetLanguageByNameOrAlias(t *testing.T) {
 			want:   "Apex",
 			wantOk: true,
 		},
+		{
+			name:   "mathematica legacy name",
+			alias:  "mathematica",
+			want:   "Mathematica",
+			wantOk: true,
+		},
+		{
+			name:   "wolfram language alias",
+			alias:  "Wolfram Language",
+			want:   "Mathematica",
+			wantOk: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -180,5 +199,24 @@ func TestGetLanguageByNameOrAlias(t *testing.T) {
 				t.Errorf("GetLanguageByNameOrAlias(%q) = %q, %t, want %q, %t", tt.alias, got, ok, tt.want, tt.wantOk)
 			}
 		})
+	}
+}
+
+// TestGetLanguagesCFileWithTryPrefix tests that .c files are only C++ when they
+// use the C++ keywords try and constexpr, not identifiers that start with them.
+func TestGetLanguagesCFileWithTryPrefix(t *testing.T) {
+	testCases := []struct {
+		path    string
+		content string
+		want    []string
+	}{
+		{path: "freezer.c", content: "void f(void)\n{\n\ttry_to_freeze();\n}\n", want: []string{"C"}},
+		{path: "lock.c", content: "int f(int *m)\n{\n\ttrylock(m);\n\treturn 0;\n}\n", want: []string{"C"}},
+		{path: "try.c", content: "int main() {\n  try {\n  } catch (...) {\n  }\n}\n", want: []string{"C++"}},
+	}
+	for _, tc := range testCases {
+		if got := GetLanguagesFromContent(tc.path, []byte(tc.content)); !slices.Equal(got, tc.want) {
+			t.Errorf("GetLanguagesFromContent(%q) = %v, want %v", tc.path, got, tc.want)
+		}
 	}
 }

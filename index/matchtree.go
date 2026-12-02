@@ -17,7 +17,6 @@ package index
 import (
 	"bytes"
 	"fmt"
-	"log"
 	"math"
 	"regexp/syntax"
 	"strings"
@@ -27,6 +26,7 @@ import (
 	"github.com/grafana/regexp"
 
 	"github.com/sourcegraph/zoekt"
+	"github.com/sourcegraph/zoekt/internal/hybridre2"
 	"github.com/sourcegraph/zoekt/internal/syntaxutil"
 	"github.com/sourcegraph/zoekt/query"
 )
@@ -142,6 +142,11 @@ type docMatchTree struct {
 	// created.
 	reason string
 
+	// repoFilter is set when predicate only looks at the document's
+	// repository. Such a filter says nothing about how well a file matches,
+	// and simplify drops it from shards where every repository passes it.
+	repoFilter bool
+
 	// mutable
 	firstDone bool
 	docID     uint32
@@ -187,11 +192,15 @@ type noVisitMatchTree struct {
 type regexpMatchTree struct {
 	regexp *regexp.Regexp
 
-	// origRegexp is the original parsed regexp from the query structure. It
-	// does not include mutations such as case sensitivity.
-	origRegexp *syntax.Regexp
+	// hybridRegexp is a size-aware wrapper that dispatches to go-re2 for
+	// large file content when ZOEKT_RE2_THRESHOLD_BYTES is configured.
+	// For small inputs and filename matches, regexp is used directly.
+	hybridRegexp *hybridre2.Regexp
 
 	fileName bool
+
+	// term identifies this regexp in BM25 term frequencies.
+	term []byte
 
 	// mutable
 	reEvaluated bool
@@ -201,17 +210,63 @@ type regexpMatchTree struct {
 	bruteForceMatchTree
 }
 
-func newRegexpMatchTree(s *query.Regexp) *regexpMatchTree {
+// regexpTerm returns the key BM25 counts the matches of r under. It is the
+// regexp itself. Lowercasing it would change its meaning, for example turning
+// a case sensitive F.o into f.o, or [A-Z] into [a-z].
+func regexpTerm(r *syntax.Regexp) []byte {
+	return []byte(syntaxutil.RegexpString(r))
+}
+
+func regexpPattern(s *query.Regexp) string {
 	prefix := ""
 	if !s.CaseSensitive {
 		prefix = "(?i)"
 	}
 
-	return &regexpMatchTree{
-		regexp:     regexp.MustCompile(prefix + syntaxutil.RegexpString(s.Regexp)),
-		origRegexp: s.Regexp,
-		fileName:   s.FileName,
+	return prefix + syntaxutil.RegexpString(s.Regexp)
+}
+
+func newRegexpMatchTree(s *query.Regexp) (*regexpMatchTree, error) {
+	pattern := regexpPattern(s)
+	re, err := regexpCache.compile(pattern)
+	if err != nil {
+		return nil, err
 	}
+
+	// hybridRegexp is only used for file content matching; skip the RE2
+	// compilation overhead for filename-only regexps.
+	var hr *hybridre2.Regexp
+	if !s.FileName {
+		hr, err = regexpCache.compileHybrid(pattern)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &regexpMatchTree{
+		regexp:       re,
+		hybridRegexp: hr,
+		fileName:     s.FileName,
+		term:         regexpTerm(s.Regexp),
+	}, nil
+}
+
+func (d *indexData) newSymbolRegexpMatchTree(s *query.Regexp) (*symbolRegexpMatchTree, error) {
+	prefilter, _, _, err := d.regexpToMatchTreeRecursive(s.Regexp, ngramSize, s.FileName, s.CaseSensitive)
+	if err != nil {
+		return nil, err
+	}
+
+	re, err := regexpCache.compile(regexpPattern(s))
+	if err != nil {
+		return nil, err
+	}
+
+	return &symbolRegexpMatchTree{
+		regexp:    re,
+		all:       isRegexpAll(s.Regexp),
+		term:      regexpTerm(s.Regexp),
+		matchTree: prefilter,
+	}, nil
 }
 
 // \bLITERAL\b
@@ -219,6 +274,9 @@ type wordMatchTree struct {
 	word string
 
 	fileName bool
+
+	// term identifies this word in BM25 term frequencies.
+	term []byte
 
 	// mutable
 	evaluated bool
@@ -259,6 +317,9 @@ type symbolRegexpMatchTree struct {
 	regexp *regexp.Regexp
 	all    bool // skips regex match if .*
 
+	// term identifies this regexp in BM25 term frequencies.
+	term []byte
+
 	reEvaluated bool
 	found       []*candidateMatch
 }
@@ -294,10 +355,11 @@ func (t *symbolRegexpMatchTree) matches(cp *contentProvider, cost int, known map
 		}
 
 		cm := &candidateMatch{
-			byteOffset:  sec.Start + uint32(idx[0]),
-			byteMatchSz: uint32(idx[1] - idx[0]),
-			symbol:      true,
-			symbolIdx:   uint32(i),
+			substrLowered: t.term,
+			byteOffset:    sec.Start + uint32(idx[0]),
+			byteMatchSz:   uint32(idx[1] - idx[0]),
+			symbol:        true,
+			symbolIdx:     uint32(i),
 		}
 		found = append(found, cm)
 	}
@@ -424,7 +486,7 @@ func (t *boostMatchTree) prepare(doc uint32) {
 
 func (t *substrMatchTree) prepare(nextDoc uint32) {
 	t.matchIterator.prepare(nextDoc)
-	t.current = t.matchIterator.candidates()
+	t.current = t.candidates()
 	t.contEvaluated = false
 }
 
@@ -802,13 +864,24 @@ func (t *regexpMatchTree) matches(cp *contentProvider, cost int, known map[match
 	}
 
 	cp.stats.RegexpsConsidered++
-	idxs := t.regexp.FindAllIndex(cp.data(t.fileName), -1)
+	data := cp.data(t.fileName)
+	// For file content, use hybridRegexp which dispatches to go-re2 when
+	// len(data) >= ZOEKT_RE2_THRESHOLD_BYTES. For filename matching, use
+	// grafana/regexp directly: filenames are always short, so the cgo
+	// call overhead of go-re2 outweighs any benefit.
+	var idxs [][]int
+	if t.fileName {
+		idxs = t.regexp.FindAllIndex(data, -1)
+	} else {
+		idxs = t.hybridRegexp.FindAllIndex(data, -1)
+	}
 	found := t.found[:0]
 	for _, idx := range idxs {
 		cm := &candidateMatch{
-			byteOffset:  uint32(idx[0]),
-			byteMatchSz: uint32(idx[1] - idx[0]),
-			fileName:    t.fileName,
+			substrLowered: t.term,
+			byteOffset:    uint32(idx[0]),
+			byteMatchSz:   uint32(idx[1] - idx[0]),
+			fileName:      t.fileName,
 		}
 
 		found = append(found, cm)
@@ -844,12 +917,15 @@ func (t *wordMatchTree) matches(cp *contentProvider, cost int, known map[matchTr
 		endBoundary := relEndOffset > 0 && (relEndOffset == len(data) || !characterClass(data[relEndOffset]))
 		if startBoundary && endBoundary {
 			found = append(found, &candidateMatch{
-				byteOffset:  uint32(offset + idx),
-				byteMatchSz: uint32(len(t.word)),
-				fileName:    t.fileName,
+				substrLowered: t.term,
+				byteOffset:    uint32(offset + idx),
+				byteMatchSz:   uint32(len(t.word)),
+				fileName:      t.fileName,
 			})
+			offset += idx + len(t.word)
+		} else {
+			offset += idx + 1
 		}
-		offset += idx + len(t.word)
 	}
 
 	t.found = found
@@ -952,7 +1028,12 @@ func (t *substrMatchTree) matches(cp *contentProvider, cost int, known map[match
 		if m.byteOffset == 0 && m.runeOffset > 0 {
 			m.byteOffset = cp.findOffset(m.fileName, m.runeOffset)
 		}
-		if m.matchContent(cp.data(m.fileName)) {
+		content := cp.data(m.fileName)
+		matched, err := m.matchContent(content)
+		if err != nil {
+			cp.panicCorrupt(err)
+		}
+		if matched {
 			pruned = append(pruned, m)
 		}
 	}
@@ -962,13 +1043,7 @@ func (t *substrMatchTree) matches(cp *contentProvider, cost int, known map[match
 	return matchesStateForSlice(t.current)
 }
 
-type matchTreeOpt struct {
-	// DisableWordMatchOptimization is used to disable the use of wordMatchTree.
-	// This was added since we do not support wordMatchTree with symbol search.
-	DisableWordMatchOptimization bool
-}
-
-func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error) {
+func (d *indexData) newMatchTree(q query.Q) (matchTree, error) {
 	if q == nil {
 		return nil, fmt.Errorf("got nil (sub)query")
 	}
@@ -991,12 +1066,15 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 		}
 
 		var tr matchTree
-		if wmt, ok := regexpToWordMatchTree(s, opt); ok {
+		if wmt, ok := regexpToWordMatchTree(s); ok {
 			// A common search we get is "\bLITERAL\b". Avoid the regex engine and
 			// provide something faster.
 			tr = wmt
 		} else {
-			tr = newRegexpMatchTree(s)
+			tr, err = newRegexpMatchTree(s)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		return &andMatchTree{
@@ -1007,7 +1085,7 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 	case *query.And:
 		var r []matchTree
 		for _, ch := range s.Children {
-			ct, err := d.newMatchTree(ch, opt)
+			ct, err := d.newMatchTree(ch)
 			if err != nil {
 				return nil, err
 			}
@@ -1017,7 +1095,7 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 	case *query.Or:
 		var r []matchTree
 		for _, ch := range s.Children {
-			ct, err := d.newMatchTree(ch, opt)
+			ct, err := d.newMatchTree(ch)
 			if err != nil {
 				return nil, err
 			}
@@ -1025,17 +1103,21 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 		}
 		return &orMatchTree{r}, nil
 	case *query.Not:
-		ct, err := d.newMatchTree(s.Child, opt)
+		ct, err := d.newMatchTree(s.Child)
 		return &notMatchTree{
 			child: ct,
 		}, err
 
 	case *query.Type:
+		if s.Type == query.TypeFileMatch {
+			// file matches are what a shard search returns anyway
+			return d.newMatchTree(s.Child)
+		}
 		if s.Type != query.TypeFileName {
-			break
+			return nil, fmt.Errorf("type:repo must be rewritten before searching a shard (see search.typeRepoSearcher)")
 		}
 
-		ct, err := d.newMatchTree(s.Child, opt)
+		ct, err := d.newMatchTree(s.Child)
 		if err != nil {
 			return nil, err
 		}
@@ -1045,7 +1127,7 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 		}, nil
 
 	case *query.Boost:
-		ct, err := d.newMatchTree(s.Child, opt)
+		ct, err := d.newMatchTree(s.Child)
 		if err != nil {
 			return nil, err
 		}
@@ -1059,7 +1141,14 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 		checksum := queryMetaChecksum(s.Field, s.Value)
 		cacheKeyField := "Meta"
 		if cached, ok := d.docMatchTreeCache.Get(cacheKeyField, checksum); ok {
-			return cached, nil
+			// Share the predicate but not the position, which an earlier or
+			// concurrent search has moved.
+			return &docMatchTree{
+				reason:     cached.reason,
+				numDocs:    cached.numDocs,
+				predicate:  cached.predicate,
+				repoFilter: cached.repoFilter,
+			}, nil
 		}
 
 		reposWant := make([]bool, len(d.repoMetaData))
@@ -1072,8 +1161,9 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 		}
 
 		mt := &docMatchTree{
-			reason:  "Meta",
-			numDocs: d.numDocs(),
+			reason:     "Meta",
+			numDocs:    d.numDocs(),
+			repoFilter: true,
 			predicate: func(docID uint32) bool {
 				repoIdx := d.repos[docID]
 				if int(repoIdx) >= len(reposWant) {
@@ -1130,39 +1220,36 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 		}, nil
 
 	case *query.Symbol:
-		// Disable WordMatchTree since we don't support it in symbols yet.
-		optCopy := opt
-		optCopy.DisableWordMatchOptimization = true
+		if err := s.Validate(); err != nil {
+			return nil, err
+		}
 
-		subMT, err := d.newMatchTree(s.Expr, optCopy)
+		if regexpQuery, ok := s.Expr.(*query.Regexp); ok {
+			return d.newSymbolRegexpMatchTree(regexpQuery)
+		}
+
+		substrQuery := s.Expr.(*query.Substring)
+		patternSize := utf8.RuneCountInString(substrQuery.Pattern)
+		if patternSize < ngramSize {
+			return d.newSymbolRegexpMatchTree(&query.Regexp{
+				Regexp:        &syntax.Regexp{Op: syntax.OpLiteral, Rune: []rune(substrQuery.Pattern)},
+				FileName:      substrQuery.FileName,
+				Content:       substrQuery.Content,
+				CaseSensitive: substrQuery.CaseSensitive,
+			})
+		}
+
+		subMT, err := d.newSubstringMatchTree(substrQuery)
 		if err != nil {
 			return nil, err
 		}
 
-		if substr, ok := subMT.(*substrMatchTree); ok {
-			return &symbolSubstrMatchTree{
-				substrMatchTree: substr,
-				patternSize:     uint32(utf8.RuneCountInString(substr.query.Pattern)),
-				fileEndRunes:    d.fileEndRunes,
-				fileEndSymbol:   d.fileEndSymbol,
-				sections:        d.runeDocSections,
-			}, nil
-		}
-
-		var regexpMT *regexpMatchTree
-		visitMatchTree(subMT, func(mt matchTree) {
-			if t, ok := mt.(*regexpMatchTree); ok {
-				regexpMT = t
-			}
-		})
-		if regexpMT == nil {
-			return nil, fmt.Errorf("found %T inside query.Symbol", subMT)
-		}
-
-		return &symbolRegexpMatchTree{
-			regexp:    regexpMT.regexp,
-			all:       isRegexpAll(regexpMT.origRegexp),
-			matchTree: subMT,
+		return &symbolSubstrMatchTree{
+			substrMatchTree: subMT.(*substrMatchTree),
+			patternSize:     uint32(patternSize),
+			fileEndRunes:    d.fileEndRunes,
+			fileEndSymbol:   d.fileEndSymbol,
+			sections:        d.runeDocSections,
 		}, nil
 
 	case *query.FileNameSet:
@@ -1187,12 +1274,10 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 			}
 			reposBranchesWant[repoIdx] = mask
 		}
-		return &docMatchTree{
-			reason:  "BranchesRepos",
-			numDocs: d.numDocs(),
-			predicate: func(docID uint32) bool {
-				return d.fileBranchMasks[docID]&reposBranchesWant[d.repos[docID]] != 0
-			},
+		return &branchQueryMatchTree{
+			masks:     reposBranchesWant,
+			fileMasks: d.fileBranchMasks,
+			repos:     d.repos,
 		}, nil
 
 	case *query.RepoSet:
@@ -1203,8 +1288,9 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 			}
 		}
 		return &docMatchTree{
-			reason:  "RepoSet",
-			numDocs: d.numDocs(),
+			reason:     "RepoSet",
+			numDocs:    d.numDocs(),
+			repoFilter: true,
 			predicate: func(docID uint32) bool {
 				return reposWant[d.repos[docID]]
 			},
@@ -1218,8 +1304,9 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 			}
 		}
 		return &docMatchTree{
-			reason:  "RepoIDs",
-			numDocs: d.numDocs(),
+			reason:     "RepoIDs",
+			numDocs:    d.numDocs(),
+			repoFilter: true,
 			predicate: func(docID uint32) bool {
 				return reposWant[d.repos[docID]]
 			},
@@ -1233,8 +1320,9 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 			}
 		}
 		return &docMatchTree{
-			reason:  "Repo",
-			numDocs: d.numDocs(),
+			reason:     "Repo",
+			numDocs:    d.numDocs(),
+			repoFilter: true,
 			predicate: func(docID uint32) bool {
 				return reposWant[d.repos[docID]]
 			},
@@ -1248,8 +1336,9 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 			}
 		}
 		return &docMatchTree{
-			reason:  "RepoRegexp",
-			numDocs: d.numDocs(),
+			reason:     "RepoRegexp",
+			numDocs:    d.numDocs(),
+			repoFilter: true,
 			predicate: func(docID uint32) bool {
 				return reposWant[d.repos[docID]]
 			},
@@ -1257,15 +1346,15 @@ func (d *indexData) newMatchTree(q query.Q, opt matchTreeOpt) (matchTree, error)
 
 	case query.RawConfig:
 		return &docMatchTree{
-			reason:  s.String(),
-			numDocs: d.numDocs(),
+			reason:     s.String(),
+			numDocs:    d.numDocs(),
+			repoFilter: true,
 			predicate: func(docID uint32) bool {
 				return uint8(s)&d.rawConfigMasks[d.repos[docID]] == uint8(s)
 			},
 		}, nil
 	}
-	log.Panicf("type %T", q)
-	return nil, nil
+	return nil, fmt.Errorf("unsupported query %T", q)
 }
 
 func (d *indexData) newSubstringMatchTree(s *query.Substring) (matchTree, error) {
@@ -1281,7 +1370,7 @@ func (d *indexData) newSubstringMatchTree(s *query.Substring) (matchTree, error)
 			FileName:      s.FileName,
 			Content:       s.Content,
 			CaseSensitive: s.CaseSensitive,
-		}), nil
+		})
 	}
 
 	result, err := d.iterateNgrams(s)
@@ -1292,10 +1381,7 @@ func (d *indexData) newSubstringMatchTree(s *query.Substring) (matchTree, error)
 	return st, nil
 }
 
-func regexpToWordMatchTree(q *query.Regexp, opt matchTreeOpt) (_ *wordMatchTree, ok bool) {
-	if opt.DisableWordMatchOptimization {
-		return nil, false
-	}
+func regexpToWordMatchTree(q *query.Regexp) (_ *wordMatchTree, ok bool) {
 	// Needs to be case sensitive
 	if !q.CaseSensitive || q.Regexp.Flags&syntax.FoldCase != 0 {
 		return nil, false
@@ -1308,10 +1394,23 @@ func regexpToWordMatchTree(q *query.Regexp, opt matchTreeOpt) (_ *wordMatchTree,
 	if sub[0].Op != syntax.OpWordBoundary || sub[1].Op != syntax.OpLiteral || sub[2].Op != syntax.OpWordBoundary {
 		return nil, false
 	}
+	// An inline flag like (?i) folds just the literal, so the flags of the
+	// whole regexp don't show it.
+	if sub[1].Flags&syntax.FoldCase != 0 {
+		return nil, false
+	}
+	// wordMatchTree wants a non-word character on each side of the literal.
+	// That is what \b means only if the literal starts and ends with a word
+	// character.
+	word := string(sub[1].Rune)
+	if word == "" || !characterClass(word[0]) || !characterClass(word[len(word)-1]) {
+		return nil, false
+	}
 
 	return &wordMatchTree{
-		word:     string(sub[1].Rune),
+		word:     word,
 		fileName: q.FileName,
+		term:     toLower([]byte(word)),
 	}, true
 }
 

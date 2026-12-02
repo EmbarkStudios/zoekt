@@ -5,6 +5,7 @@ import (
 	"container/heap"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"sort"
@@ -17,7 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
-	sglog "github.com/sourcegraph/log"
+	"github.com/sourcegraph/zoekt/internal/logging"
 )
 
 type queueItem struct {
@@ -53,11 +54,11 @@ type Queue struct {
 	items        map[uint32]*queueItem
 	pq           pqueue
 	seq          int64
-	logger       sglog.Logger
+	logger       *slog.Logger
 	newQueueItem func(uint32) *queueItem
 }
 
-func NewQueue(backoffDuration, maxBackoffDuration time.Duration, l sglog.Logger) *Queue {
+func NewQueue(backoffDuration, maxBackoffDuration time.Duration, l *slog.Logger) *Queue {
 	if backoffDuration < 0 || maxBackoffDuration < 0 {
 		backoffDuration = 0
 		maxBackoffDuration = 0
@@ -77,7 +78,7 @@ func NewQueue(backoffDuration, maxBackoffDuration time.Duration, l sglog.Logger)
 		items:        map[uint32]*queueItem{},
 		pq:           make(pqueue, 0),
 		seq:          0,
-		logger:       l.Scoped("queue"),
+		logger:       logging.Scoped(l, "queue"),
 		newQueueItem: newQueueItem,
 	}
 }
@@ -124,6 +125,13 @@ func (q *Queue) AddOrUpdate(opts IndexOptions) {
 	q.mu.Lock()
 	item := q.getOrAdd(opts.RepoID)
 	if !reflect.DeepEqual(item.opts, opts) {
+		if item.indexed && item.heapIdx >= 0 {
+			// A periodic recheck is not time spent waiting for an update.
+			// Keep the original age only if an update was already pending.
+			q.seq++
+			item.seq = q.seq
+			item.dateAddedToQueue = time.Now()
+		}
 		item.indexed = false
 		item.opts = opts
 	}
@@ -276,7 +284,14 @@ func (q *Queue) handleDebugQueue(w http.ResponseWriter, r *http.Request) {
 // SetIndexed sets what the currently indexed options are for opts.RepoID.
 func (q *Queue) SetIndexed(opts IndexOptions, state indexState) {
 	q.mu.Lock()
-	item := q.getOrAdd(opts.RepoID)
+	item := q.get(opts.RepoID)
+	if item == nil {
+		// MaybeRemoveMissing stopped tracking the repository while it was
+		// indexed. Recreating it here would leave an item without options that
+		// Bump hands out if the repository is assigned again.
+		q.mu.Unlock()
+		return
+	}
 
 	item.indexState = state
 	if state != indexStateFail {
@@ -316,7 +331,7 @@ func (q *Queue) MaybeRemoveMissing(ids []uint32) []uint32 {
 
 	// heuristically skip expensive work
 	if sameSize {
-		debugLog.Printf("skipping MaybeRemoveMissing due to same size: %d", len(ids))
+		slog.Debug("skipping MaybeRemoveMissing due to same size", "count", len(ids))
 		return nil
 	}
 

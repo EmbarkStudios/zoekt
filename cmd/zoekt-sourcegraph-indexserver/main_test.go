@@ -6,22 +6,23 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
-	sglog "github.com/sourcegraph/log"
-	"github.com/sourcegraph/log/logtest"
 	"github.com/stretchr/testify/require"
 	"github.com/xeipuuv/gojsonschema"
 	"google.golang.org/grpc"
 
 	"github.com/sourcegraph/zoekt"
 	configv1 "github.com/sourcegraph/zoekt/cmd/zoekt-sourcegraph-indexserver/grpc/protos/sourcegraph/zoekt/configuration/v1"
+	"github.com/sourcegraph/zoekt/index"
 	"github.com/sourcegraph/zoekt/internal/tenant"
 )
 
@@ -44,7 +45,6 @@ func TestServer_defaultArgs(t *testing.T) {
 		IndexDir:    "/testdata/index",
 		Parallelism: 6,
 		Incremental: true,
-		FileLimit:   1 << 20,
 	}
 	got := s.indexArgs(IndexOptions{Name: "testName"})
 	if !cmp.Equal(got, want) {
@@ -56,6 +56,27 @@ func TestIndexNoTenant(t *testing.T) {
 	s := &Server{}
 	_, err := s.index(context.Background(), &indexArgs{})
 	require.ErrorIs(t, err, tenant.ErrMissingTenant)
+}
+
+func TestTruncateFailureMessageForSourcegraph(t *testing.T) {
+	t.Run("preserves short message", func(t *testing.T) {
+		require.Equal(t, "boom", truncateFailureMessageForSourcegraph("boom"))
+	})
+
+	t.Run("truncates oversized utf8 message", func(t *testing.T) {
+		input := strings.Repeat("é", maxFailureMessageBytes) + "tail"
+
+		got := truncateFailureMessageForSourcegraph(input)
+		parts := strings.Split(got, failureMessageTruncationMarker)
+
+		require.Len(t, parts, 2)
+		require.LessOrEqual(t, len(got), maxFailureMessageBytes)
+		require.True(t, utf8.ValidString(got))
+		require.NotEmpty(t, parts[0])
+		require.True(t, strings.HasPrefix(input, parts[0]))
+		require.Contains(t, parts[1], "tail")
+		require.Less(t, len(parts[0])+len(parts[1]), len(input))
+	})
 }
 
 func TestServer_parallelism(t *testing.T) {
@@ -193,17 +214,16 @@ func TestListRepoIDs(t *testing.T) {
 
 func TestMain(m *testing.M) {
 	flag.Parse()
-	level := sglog.LevelInfo
 	if !testing.Verbose() {
 		log.SetOutput(io.Discard)
-		debugLog.SetOutput(io.Discard)
-		infoLog.SetOutput(io.Discard)
-		errorLog.SetOutput(io.Discard)
-		level = sglog.LevelNone
 	}
 
-	logtest.InitWithLevel(m, level)
 	os.Exit(m.Run())
+}
+
+// newTestLogger returns a logger that writes to the test output.
+func newTestLogger(t *testing.T) *slog.Logger {
+	return slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
 func TestCreateEmptyShard(t *testing.T) {
@@ -218,7 +238,6 @@ func TestCreateEmptyShard(t *testing.T) {
 		Incremental: true,
 		IndexDir:    dir,
 		Parallelism: 1,
-		FileLimit:   1,
 	}
 
 	if err := createEmptyShard(args); err != nil {
@@ -285,7 +304,7 @@ func TestDefaultGRPCServiceConfigurationSyntax(t *testing.T) {
 	if !result.Valid() {
 		var errs strings.Builder
 		for _, err := range result.Errors() {
-			errs.WriteString(fmt.Sprintf("- %s\n", err))
+			fmt.Fprintf(&errs, "- %s\n", err)
 		}
 
 		t.Fatalf("default service config is invalid:\n%s", errs.String())
@@ -444,5 +463,51 @@ func TestAddDefaultPort(t *testing.T) {
 				t.Errorf("addDefaultPort(%q) mismatch (-want +got):\n%s", test.input, diff)
 			}
 		})
+	}
+}
+
+func TestSumSkippedFiles(t *testing.T) {
+	opts := index.Options{
+		IndexDir: t.TempDir(),
+		SizeMax:  100,
+		ShardMax: 1, // one document per shard
+		RepositoryDescription: zoekt.Repository{
+			ID:       1,
+			Name:     "repo",
+			Branches: []zoekt.RepositoryBranch{{Name: "main"}, {Name: "dev"}},
+		},
+	}
+	opts.SetDefaults()
+
+	b, err := index.NewBuilder(opts)
+	require.NoError(t, err)
+	for _, doc := range []index.Document{
+		{Name: "big", Content: []byte(strings.Repeat("a", 200)), Branches: []string{"main"}},
+		{Name: "bin", Content: []byte("a\x00b"), Branches: []string{"dev"}},
+		{Name: "ok", Content: []byte("hello"), Branches: []string{"main", "dev"}},
+	} {
+		require.NoError(t, b.Add(doc))
+	}
+	require.NoError(t, b.Finish())
+	require.Len(t, opts.FindAllShards(), 3)
+
+	got, err := sumSkippedFiles(&opts)
+	require.NoError(t, err)
+	want := zoekt.SkippedFiles{
+		TooLarge: zoekt.SkippedFileCount{Total: 1, DefaultBranch: 1},
+		Binary:   zoekt.SkippedFileCount{Total: 1},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("sum mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGetEnvWithDefaultInt(t *testing.T) {
+	if got := getEnvWithDefaultInt("ZOEKT_TEST_INT", 7); got != 7 {
+		t.Fatalf("unset: got %d, want 7", got)
+	}
+	t.Setenv("ZOEKT_TEST_INT", "3")
+	if got := getEnvWithDefaultInt("ZOEKT_TEST_INT", 7); got != 3 {
+		t.Fatalf("set: got %d, want 3", got)
 	}
 }

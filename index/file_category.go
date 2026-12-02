@@ -12,6 +12,18 @@ import (
 // A file's category is used in search scoring to determine the weight of a file match.
 type FileCategory byte
 
+type fileRankFlags byte
+
+const (
+	fileRankTest fileRankFlags = 1 << iota
+	fileRankVendored
+	fileRankGenerated
+)
+
+func (f fileRankFlags) has(flag fileRankFlags) bool {
+	return f&flag != 0
+}
+
 const (
 	// FileCategoryMissing is a sentinel value that indicates we never computed the file category during indexing
 	// (which means we're reading from an old index version). This value can never be written to the index.
@@ -26,29 +38,42 @@ const (
 	FileCategoryDocumentation
 )
 
+// DetermineFileCategory computes the persisted category and independent ranking
+// flags together. Call it before discarding content: ranking must retain all
+// applicable classifications even though the category stores only the first.
 func DetermineFileCategory(doc *Document) {
-	if doc.SkipReason == SkipReasonBinary {
-		doc.Category = FileCategoryBinary
-		return
-	}
-
 	name := doc.Name
 	content := doc.Content
 
-	// If this document was skipped because it was too large, just guess the category based on the filename to avoid
-	// examining the contents. Note: passing nil content is allowed by the go-enry contract.
+	// If this document was skipped as too large or binary,
+	// guess the category based on the filename to avoid examining the contents.
+	// Note: passing nil content is allowed by the go-enry contract.
 	if doc.SkipReason == SkipReasonTooLarge || doc.SkipReason == SkipReasonBinary {
 		content = nil
 	}
 
-	category := FileCategoryDefault
+	var flags fileRankFlags
 	if enry.IsTest(name) {
+		flags |= fileRankTest
+	}
+	if enry.IsVendor(name) {
+		flags |= fileRankVendored
+	}
+	if enry.IsGenerated(name, content) {
+		flags |= fileRankGenerated
+	}
+	doc.rankFlags = flags
+
+	category := FileCategoryDefault
+	if doc.SkipReason == SkipReasonBinary {
+		category = FileCategoryBinary
+	} else if flags.has(fileRankTest) {
 		category = FileCategoryTest
 	} else if enry.IsDotFile(name) {
 		category = FileCategoryDotFile
-	} else if enry.IsVendor(name) {
+	} else if flags.has(fileRankVendored) {
 		category = FileCategoryVendored
-	} else if enry.IsGenerated(name, content) {
+	} else if flags.has(fileRankGenerated) {
 		category = FileCategoryGenerated
 	} else if enry.IsConfiguration(name) {
 		category = FileCategoryConfig
@@ -57,6 +82,15 @@ func DetermineFileCategory(doc *Document) {
 	}
 
 	doc.Category = category
+}
+
+// setUnclassifiedCategory sets a category without go-enry, so the ranking flags stay unset.
+func setUnclassifiedCategory(doc *Document) {
+	if doc.SkipReason == SkipReasonBinary {
+		doc.Category = FileCategoryBinary
+	} else if doc.Category == FileCategoryMissing {
+		doc.Category = FileCategoryDefault
+	}
 }
 
 // lowPriority returns true if this file category is considered 'low priority'. This is used

@@ -3,12 +3,101 @@ package index
 import (
 	"bytes"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"testing/quick"
 	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/sourcegraph/zoekt"
 )
+
+func TestFindOffsetUTF8(t *testing.T) {
+	for _, unit := range []string{"", "a", "é", "界", "😀", "aé界😀"} {
+		t.Run(unit, func(t *testing.T) {
+			content := strings.Repeat(unit, 2*runeOffsetFrequency+1)
+			searcher := searcherForTest(t, testShardBuilder(t, nil,
+				Document{Name: "first", Content: []byte("é")},
+				Document{Name: "second", Content: []byte(content)},
+			))
+			defer searcher.Close()
+			cp := contentProvider{id: searcher.(*indexData)}
+			cp.setDocument(1)
+
+			var offsets []uint32
+			for byteOffset := range content {
+				offsets = append(offsets, uint32(byteOffset))
+			}
+			offsets = append(offsets, uint32(len(content)))
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					t.Errorf("findOffset panicked for valid UTF-8: %v", recovered)
+				}
+			}()
+			for r, want := range offsets {
+				if got := cp.findOffset(false, uint32(r)); got != want {
+					t.Fatalf("findOffset(%d) = %d, want %d", r, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestFindOffsetUTF8FileEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		contents []string
+		doc      uint32
+	}{
+		{"following_bytes", []string{"é\xf0", "\x9f\x98\x80needle"}, 0},
+		{"empty_files", []string{"é", "", "\xf0", "", "\x9f\x98\x80"}, 4},
+		{"ascii_prefix", []string{"é" + strings.Repeat("a", runeOffsetFrequency), "é"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var docs []Document
+			for i, content := range tc.contents {
+				docs = append(docs, Document{Name: fmt.Sprint(i), Content: []byte(content)})
+			}
+			searcher := searcherForTest(t, testShardBuilder(t, nil, docs...))
+			defer searcher.Close()
+			cp := contentProvider{id: searcher.(*indexData)}
+			cp.setDocument(tc.doc)
+
+			// Incomplete runes end with their file, not with the next file's bytes.
+			content := tc.contents[tc.doc]
+			r := uint32(utf8.RuneCountInString(content))
+			if got := cp.findOffset(false, r); got != uint32(len(content)) {
+				t.Fatalf("findOffset(%d) = %d, want %d", r, got, len(content))
+			}
+		})
+	}
+}
+
+func TestFindOffsetFilenameBoundaries(t *testing.T) {
+	searcher := searcherForTest(t, testShardBuilder(t, nil,
+		Document{Name: "é\xf0"},
+		Document{Name: "\x9f\x98\x80needle"},
+	))
+	defer searcher.Close()
+	for _, tc := range []struct {
+		name       string
+		doc, runes uint32
+	}{
+		{"file_end", 0, 2},
+		{"file_start", 1, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := contentProvider{id: searcher.(*indexData)}
+			cp.setDocument(tc.doc)
+			// The incomplete rune and continuation bytes belong to separate names.
+			if got := cp.findOffset(true, tc.runes); got != 3 {
+				t.Fatalf("findOffset(%d) = %d, want 3", tc.runes, got)
+			}
+		})
+	}
+}
 
 func getNewlines(data []byte) newlines {
 	var locs []uint32
@@ -223,67 +312,67 @@ func TestChunkMatches(t *testing.T) {
 		candidateMatches: []*candidateMatch{match_0_2},
 		numContextLines:  0,
 		want: []candidateChunk{{
-			firstLine:  1,
-			minOffset:  0,
-			lastLine:   1,
-			maxOffset:  2,
-			candidates: []*candidateMatch{match_0_2},
+			endCandidate: 1,
+			firstLine:    1,
+			minOffset:    0,
+			lastLine:     1,
+			maxOffset:    2,
 		}},
 	}, {
 		candidateMatches: []*candidateMatch{match_0_2},
 		numContextLines:  5,
 		want: []candidateChunk{{
-			firstLine:  1,
-			minOffset:  0,
-			lastLine:   1,
-			maxOffset:  2,
-			candidates: []*candidateMatch{match_0_2},
+			endCandidate: 1,
+			firstLine:    1,
+			minOffset:    0,
+			lastLine:     1,
+			maxOffset:    2,
 		}},
 	}, {
 		candidateMatches: []*candidateMatch{match_0_2, match_6_10},
 		numContextLines:  0,
 		want: []candidateChunk{{
-			firstLine:  1,
-			minOffset:  0,
-			lastLine:   1,
-			maxOffset:  10,
-			candidates: []*candidateMatch{match_0_2, match_6_10},
+			endCandidate: 2,
+			firstLine:    1,
+			minOffset:    0,
+			lastLine:     1,
+			maxOffset:    10,
 		}},
 	}, {
 		candidateMatches: []*candidateMatch{match_0_2, match_10_16},
 		numContextLines:  0,
 		want: []candidateChunk{{
-			firstLine:  1,
-			minOffset:  0,
-			lastLine:   2,
-			maxOffset:  16,
-			candidates: []*candidateMatch{match_0_2, match_10_16},
+			endCandidate: 2,
+			firstLine:    1,
+			minOffset:    0,
+			lastLine:     2,
+			maxOffset:    16,
 		}},
 	}, {
 		candidateMatches: []*candidateMatch{match_0_2, match_19_42},
 		numContextLines:  0,
 		want: []candidateChunk{{
-			firstLine:  1,
-			minOffset:  0,
-			lastLine:   1,
-			maxOffset:  2,
-			candidates: []*candidateMatch{match_0_2},
+			endCandidate: 1,
+			firstLine:    1,
+			minOffset:    0,
+			lastLine:     1,
+			maxOffset:    2,
 		}, {
-			firstLine:  2,
-			minOffset:  19,
-			lastLine:   4,
-			maxOffset:  42,
-			candidates: []*candidateMatch{match_19_42},
+			endCandidate: 2,
+			firstLine:    2,
+			minOffset:    19,
+			lastLine:     4,
+			maxOffset:    42,
 		}},
 	}, {
 		candidateMatches: []*candidateMatch{match_0_2, match_19_42},
 		numContextLines:  1,
 		want: []candidateChunk{{
-			firstLine:  1,
-			minOffset:  0,
-			lastLine:   4,
-			maxOffset:  42,
-			candidates: []*candidateMatch{match_0_2, match_19_42},
+			endCandidate: 2,
+			firstLine:    1,
+			minOffset:    0,
+			lastLine:     4,
+			maxOffset:    42,
 		}},
 	}, {
 		candidateMatches: []*candidateMatch{
@@ -291,23 +380,23 @@ func TestChunkMatches(t *testing.T) {
 		},
 		numContextLines: 0,
 		want: []candidateChunk{{
-			firstLine:  1,
-			minOffset:  0,
-			lastLine:   1,
-			maxOffset:  2,
-			candidates: []*candidateMatch{match_0_2},
+			endCandidate: 1,
+			firstLine:    1,
+			minOffset:    0,
+			lastLine:     1,
+			maxOffset:    2,
 		}, {
-			firstLine:  2,
-			minOffset:  19,
-			lastLine:   4,
-			maxOffset:  48,
-			candidates: []*candidateMatch{match_19_42, match_45_48},
+			endCandidate: 3,
+			firstLine:    2,
+			minOffset:    19,
+			lastLine:     4,
+			maxOffset:    48,
 		}, {
-			firstLine:  6,
-			minOffset:  71,
-			lastLine:   6,
-			maxOffset:  72,
-			candidates: []*candidateMatch{match_71_72},
+			endCandidate: 4,
+			firstLine:    6,
+			minOffset:    71,
+			lastLine:     6,
+			maxOffset:    72,
 		}},
 	}, {
 		candidateMatches: []*candidateMatch{
@@ -315,19 +404,122 @@ func TestChunkMatches(t *testing.T) {
 		},
 		numContextLines: 100,
 		want: []candidateChunk{{
-			firstLine:  1,
-			minOffset:  0,
-			lastLine:   6,
-			maxOffset:  72,
-			candidates: []*candidateMatch{match_0_2, match_19_42, match_45_48, match_71_72},
+			endCandidate: 4,
+			firstLine:    1,
+			minOffset:    0,
+			lastLine:     6,
+			maxOffset:    72,
 		}},
 	}}
 
 	newlines := getNewlines(content)
-	for _, tt := range cases {
-		t.Run("", func(t *testing.T) {
-			got := chunkCandidates(tt.candidateMatches, newlines, tt.numContextLines)
+	for i, tt := range cases {
+		t.Run(fmt.Sprintf("case_%d", i), func(t *testing.T) {
+			got, _ := chunkCandidates(tt.candidateMatches, newlines, content, tt.numContextLines)
 			if diff := cmp.Diff(fmt.Sprintf("%#v\n", tt.want), fmt.Sprintf("%#v\n", got)); diff != "" {
+				t.Fatal(diff)
+			}
+		})
+	}
+}
+
+func TestLineNumberCursor(t *testing.T) {
+	for _, content := range []string{"", "one", "one\ntwo", "one\ntwo\n", "\n\n", "é\nmiddle\nend"} {
+		t.Run(fmt.Sprintf("len_%d", len(content)), func(t *testing.T) {
+			nls := getNewlines([]byte(content))
+			sequences := [][]uint32{{}}
+			for offset := uint32(0); offset <= uint32(len(content)); offset++ {
+				sequences[0] = append(sequences[0], offset)
+			}
+			sequences = append(sequences, []uint32{0, uint32(len(content))})
+			// Decreasing offsets violate the input invariant, but must still
+			// resolve correctly.
+			descending := slices.Clone(sequences[0])
+			slices.Reverse(descending)
+			sequences = append(sequences, descending)
+
+			for _, offsets := range sequences {
+				cursor := lineNumberCursor{newlines: nls}
+				for _, offset := range offsets {
+					if got, want := cursor.atOffset(offset), nls.atOffset(offset); got != want {
+						t.Fatalf("atOffset(%d) = %d, want %d for %q", offset, got, want, content)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestFillContentChunkMatchesSortsAndIsolatesRanges(t *testing.T) {
+	content := []byte("zero\none\ntwo\n")
+	searcher := searcherForTest(t, testShardBuilder(t, nil, Document{Name: "f1", Content: content}))
+	id := searcher.(*indexData)
+	cp := &contentProvider{id: id, stats: &zoekt.Stats{}}
+	cp.setDocument(0)
+
+	first := &candidateMatch{byteOffset: 0, byteMatchSz: 4}
+	last := &candidateMatch{byteOffset: 9, byteMatchSz: 3}
+	unsorted := []*candidateMatch{last, first}
+	got := cp.fillContentChunkMatches(unsorted, 0, "", &zoekt.SearchOptions{})
+	want := cp.fillContentChunkMatches([]*candidateMatch{first, last}, 0, "", &zoekt.SearchOptions{})
+
+	if unsorted[0] != first {
+		t.Fatal("unsorted matches were not sorted before chunk construction")
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatal(diff)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d chunks, want 2", len(got))
+	}
+	secondRange := got[1].Ranges[0]
+	got[0].Ranges = append(got[0].Ranges, zoekt.Range{Start: zoekt.Location{ByteOffset: 99}})
+	if diff := cmp.Diff(secondRange, got[1].Ranges[0]); diff != "" {
+		t.Fatalf("appending to one chunk's ranges changed the next chunk: %s", diff)
+	}
+}
+
+func TestChunkCandidateRanges(t *testing.T) {
+	cases := []struct {
+		name       string
+		content    []byte
+		candidates []*candidateMatch
+		want       []zoekt.Range
+	}{
+		{
+			name:    "newline and eof endpoints",
+			content: []byte("é\n\nlast\n"),
+			candidates: []*candidateMatch{
+				{byteOffset: 0, byteMatchSz: 0},
+				{byteOffset: 2, byteMatchSz: 1},
+				{byteOffset: 3, byteMatchSz: 0},
+				{byteOffset: 4, byteMatchSz: 5},
+				{byteOffset: 9, byteMatchSz: 0},
+			},
+			want: []zoekt.Range{
+				{Start: zoekt.Location{ByteOffset: 0, LineNumber: 1, Column: 1}, End: zoekt.Location{ByteOffset: 0, LineNumber: 1, Column: 1}},
+				{Start: zoekt.Location{ByteOffset: 2, LineNumber: 1, Column: 2}, End: zoekt.Location{ByteOffset: 3, LineNumber: 1, Column: 3}},
+				{Start: zoekt.Location{ByteOffset: 3, LineNumber: 2, Column: 1}, End: zoekt.Location{ByteOffset: 3, LineNumber: 2, Column: 1}},
+				{Start: zoekt.Location{ByteOffset: 4, LineNumber: 3, Column: 1}, End: zoekt.Location{ByteOffset: 9, LineNumber: 3, Column: 6}},
+				{Start: zoekt.Location{ByteOffset: 9, LineNumber: 4, Column: 1}, End: zoekt.Location{ByteOffset: 9, LineNumber: 4, Column: 1}},
+			},
+		},
+		{
+			name:    "multiline match ending at eof",
+			content: []byte("é\nmiddle\nend"),
+			candidates: []*candidateMatch{
+				{byteOffset: 0, byteMatchSz: 13},
+			},
+			want: []zoekt.Range{
+				{Start: zoekt.Location{ByteOffset: 0, LineNumber: 1, Column: 1}, End: zoekt.Location{ByteOffset: 13, LineNumber: 3, Column: 4}},
+			},
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			_, got := chunkCandidates(tt.candidates, getNewlines(tt.content), tt.content, 0)
+			if diff := cmp.Diff(tt.want, got); diff != "" {
 				t.Fatal(diff)
 			}
 		})
@@ -460,6 +652,42 @@ func TestFindMaxOverlappingSection(t *testing.T) {
 			}
 			if got != tt.wantSecIdx {
 				t.Fatalf("expected section %d, got %d", tt.wantSecIdx, got)
+			}
+		})
+	}
+}
+
+func TestFindOffsetCorpusEndOnSample(t *testing.T) {
+	// Each shard's corpus ends exactly on a rune offset sample, which has no
+	// rune to trigger it.
+	for _, tc := range []struct {
+		name  string
+		names []string
+		docs  []string
+	}{
+		{"content_non_ascii_last", []string{"a", "b"}, []string{"abc", strings.Repeat("é", 2*runeOffsetFrequency-3)}},
+		{"content_ascii_last", []string{"a", "b"}, []string{strings.Repeat("é", runeOffsetFrequency/2), strings.Repeat("a", runeOffsetFrequency/2)}},
+		{"filename", []string{"a", strings.Repeat("é", runeOffsetFrequency-1)}, []string{"x", "y"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var docs []Document
+			for i := range tc.docs {
+				docs = append(docs, Document{Name: tc.names[i], Content: []byte(tc.docs[i])})
+			}
+			searcher := searcherForTest(t, testShardBuilder(t, nil, docs...))
+			defer searcher.Close()
+			cp := contentProvider{id: searcher.(*indexData)}
+			last := len(docs) - 1
+			cp.setDocument(uint32(last))
+			for _, filename := range []bool{false, true} {
+				s := tc.docs[last]
+				if filename {
+					s = tc.names[last]
+				}
+				r := uint32(utf8.RuneCountInString(s))
+				if got := cp.findOffset(filename, r); got != uint32(len(s)) {
+					t.Errorf("findOffset(filename=%t, %d) = %d, want %d", filename, r, got, len(s))
+				}
 			}
 		})
 	}

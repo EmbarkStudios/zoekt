@@ -16,30 +16,17 @@ package index
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/internal/ctags"
+	"github.com/sourcegraph/zoekt/languages"
 )
-
-// Make sure all names are lowercase here, since they are normalized
-var enryLanguageMappings = map[string]string{
-	"c#": "c_sharp",
-}
-
-func normalizeLanguage(filetype string) string {
-	normalized := strings.ToLower(filetype)
-	if mapped, ok := enryLanguageMappings[normalized]; ok {
-		normalized = mapped
-	}
-
-	return normalized
-}
 
 func parseSymbols(todo []*Document, languageMap ctags.LanguageMap, parserBins ctags.ParserBinMap) error {
 	monitor := newMonitor()
@@ -55,9 +42,7 @@ func parseSymbols(todo []*Document, languageMap ctags.LanguageMap, parserBins ct
 			continue
 		}
 
-		DetermineLanguageIfUnknown(doc)
-
-		parserType := languageMap[normalizeLanguage(doc.Language)]
+		parserType := languageMap[languages.NormalizeLanguage(doc.Language)]
 		if parserType == ctags.NoCTags {
 			continue
 		}
@@ -69,9 +54,15 @@ func parseSymbols(todo []*Document, languageMap ctags.LanguageMap, parserBins ct
 
 		monitor.BeginParsing(doc)
 		es, err := parser.Parse(doc.Name, doc.Content, parserType)
-		monitor.EndParsing(es)
+		monitor.EndParsing(es, parserType, err)
 
 		if err != nil {
+			var timeoutErr *ctags.ParseTimeoutError
+			if errors.As(err, &timeoutErr) {
+				// Symbol extraction is best effort. A timeout only means this file
+				// has no symbol metadata, so continue indexing the remaining files.
+				continue
+			}
 			return err
 		}
 		if len(es) == 0 {
@@ -226,6 +217,7 @@ type monitor struct {
 
 	currentDocName       string
 	currentDocSize       int
+	currentDocStart      time.Time
 	currentDocStuckCount int
 
 	done chan struct{}
@@ -250,11 +242,12 @@ func (m *monitor) BeginParsing(doc *Document) {
 	// set current doc
 	m.currentDocName = doc.Name
 	m.currentDocSize = len(doc.Content)
+	m.currentDocStart = now
 
 	m.mu.Unlock()
 }
 
-func (m *monitor) EndParsing(entries []*ctags.Entry) {
+func (m *monitor) EndParsing(entries []*ctags.Entry, parserType ctags.CTagsParserType, err error) {
 	now := time.Now()
 	m.mu.Lock()
 	m.lastUpdate = now
@@ -263,15 +256,19 @@ func (m *monitor) EndParsing(entries []*ctags.Entry) {
 	m.totalSize += m.currentDocSize
 	m.totalSymbols += len(entries)
 
-	// inform done if we warned about current document
-	if m.currentDocStuckCount > 0 {
-		log.Printf("symbol analysis for %s (size %d bytes) is done and found %d symbols", m.currentDocName, m.currentDocSize, len(entries))
-		m.currentDocStuckCount = 0
+	var timeoutErr *ctags.ParseTimeoutError
+	if errors.As(err, &timeoutErr) {
+		slog.Warn("skipping symbol analysis after timeout", "file", m.currentDocName, "parser", ctags.ParserToString(parserType), "duration", now.Sub(m.currentDocStart).Truncate(time.Second), "timeout", timeoutErr.Timeout, "size_bytes", m.currentDocSize)
+	} else if m.currentDocStuckCount > 0 {
+		// Inform done if we warned about the current document.
+		slog.Info("symbol analysis for document is done", "file", m.currentDocName, "size_bytes", m.currentDocSize, "symbols", len(entries))
 	}
+	m.currentDocStuckCount = 0
 
 	// unset current document
 	m.currentDocName = ""
 	m.currentDocSize = 0
+	m.currentDocStart = time.Time{}
 
 	m.mu.Unlock()
 }
@@ -292,7 +289,7 @@ func (m *monitor) run() {
 		case <-m.done:
 			now := time.Now()
 			m.mu.Lock()
-			log.Printf("symbol analysis finished for shard statistics: duration=%v symbols=%d bytes=%d", now.Sub(m.start).Truncate(time.Second), m.totalSymbols, m.totalSize)
+			slog.Info("symbol analysis finished for shard", "duration", now.Sub(m.start).Truncate(time.Second), "symbols", m.totalSymbols, "size_bytes", m.totalSize)
 			m.mu.Unlock()
 			return
 
@@ -303,14 +300,14 @@ func (m *monitor) run() {
 			report := monitorReportStuck * (1 << m.currentDocStuckCount) // double the amount of time each time we report
 			if m.currentDocName != "" && running >= report {
 				m.currentDocStuckCount++
-				log.Printf("WARN: symbol analysis for %s (%d bytes) has been running for %v", m.currentDocName, m.currentDocSize, running)
+				slog.Warn("symbol analysis for document is still running", "file", m.currentDocName, "size_bytes", m.currentDocSize, "duration", running)
 			}
 			m.mu.Unlock()
 
 		case <-statusTicker.C:
 			now := time.Now()
 			m.mu.Lock()
-			log.Printf("DEBUG: symbol analysis still running for shard statistics: duration=%v symbols=%d bytes=%d", now.Sub(m.start).Truncate(time.Second), m.totalSymbols, m.totalSize)
+			slog.Debug("symbol analysis still running for shard", "duration", now.Sub(m.start).Truncate(time.Second), "symbols", m.totalSymbols, "size_bytes", m.totalSize)
 			m.mu.Unlock()
 		}
 	}

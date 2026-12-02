@@ -27,7 +27,9 @@ import (
 // Note: a lot of these can be in memory, so think about fieldalignment when
 // modify the fields of this structure.
 type candidateMatch struct {
-	substrBytes   []byte
+	substrBytes []byte
+	// substrLowered is the lowercased pattern. Regexp and word matches set it
+	// to their term, which BM25 uses to tell terms apart.
 	substrLowered []byte
 
 	scoreWeight float64
@@ -44,15 +46,39 @@ type candidateMatch struct {
 	caseSensitive bool
 	fileName      bool
 	symbol        bool
+	// substrHasRuneError is set when substrBytes contains U+FFFD, which the
+	// index also stores for each invalid UTF-8 byte.
+	substrHasRuneError bool
 }
 
-// Matches content against the substring, and populates byteMatchSz on success
-func (m *candidateMatch) matchContent(content []byte) bool {
+// Matches content against the substring, and populates byteMatchSz on success.
+func (m *candidateMatch) matchContent(content []byte) (bool, error) {
+	kind := "content"
+	if m.fileName {
+		kind = "filename"
+	}
+	if m.byteOffset > uint32(len(content)) {
+		return false, fmt.Errorf("corrupt index: match byte offset %d is after %s size %d", m.byteOffset, kind, len(content))
+	}
+
 	if m.caseSensitive {
+		if m.substrHasRuneError {
+			// The index stores an invalid UTF-8 byte as U+FFFD, so the
+			// candidate may match fewer bytes than the pattern has.
+			sz, ok, truncated := runesEqual(m.substrBytes, content[m.byteOffset:])
+			if truncated {
+				return false, fmt.Errorf("corrupt index: case-sensitive match at byte offset %d extends beyond %s size %d", m.byteOffset, kind, len(content))
+			}
+			m.byteMatchSz = uint32(sz)
+			return ok, nil
+		}
+		if uint64(m.byteOffset)+uint64(len(m.substrBytes)) > uint64(len(content)) {
+			return false, fmt.Errorf("corrupt index: case-sensitive match span [%d:%d] exceeds %s size %d", m.byteOffset, uint64(m.byteOffset)+uint64(len(m.substrBytes)), kind, len(content))
+		}
 		comp := bytes.Equal(m.substrBytes, content[m.byteOffset:m.byteOffset+uint32(len(m.substrBytes))])
 
 		m.byteMatchSz = uint32(len(m.substrBytes))
-		return comp
+		return comp, nil
 	} else {
 		// It is tempting to try a simple ASCII based
 		// comparison if possible, but we need more
@@ -61,9 +87,13 @@ func (m *candidateMatch) matchContent(content []byte) bool {
 		// as upper case variant). We can only degrade to
 		// ASCII if we are sure that both the corpus and the
 		// query is ASCII only
-		sz, ok := caseFoldingEqualsRunes(m.substrLowered, content[m.byteOffset:])
+		// Keep the lowered pattern for rune-extent checks, not value comparison.
+		sz, ok, truncated := caseFoldingEqualsRunes(m.substrBytes, content[m.byteOffset:], m.substrLowered)
+		if truncated {
+			return false, fmt.Errorf("corrupt index: case-insensitive match at byte offset %d extends beyond %s size %d", m.byteOffset, kind, len(content))
+		}
 		m.byteMatchSz = uint32(sz)
-		return ok
+		return ok, nil
 	}
 }
 

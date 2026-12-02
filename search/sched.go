@@ -2,7 +2,8 @@ package search
 
 import (
 	"context"
-	"log"
+	"errors"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/sourcegraph/zoekt"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -19,9 +21,11 @@ import (
 // scheduler is for managing concurrent searches.
 type scheduler interface {
 	// Acquire blocks until a normal process is created (ie for a search
-	// request). See process documentation. It will only return an error if the
-	// context expires.
-	Acquire(ctx context.Context) (*process, error)
+	// request) in the requested scheduling class. See process documentation. It
+	// will only return an error if the context expires. If ctx expired with
+	// cause zoekt.ErrOverloaded (see withAdmissionDeadline) it returns
+	// zoekt.ErrOverloaded.
+	Acquire(ctx context.Context, class zoekt.SchedulingClass) (*process, error)
 }
 
 // The ZOEKTSCHED environment variable controls variables within the
@@ -37,17 +41,43 @@ type scheduler interface {
 //	queries to run in the larger interactive queue for Xs before moving them
 //	to the batch queue.
 //
-// Note: these tuneables should be regarded as temporary while we experiment
-// with our scheduler in production. They should not be relied upon in
-// customers/sourcegraph.com in a permanent manor (only temporary).
+//	queuewaitseconds: setting queuewaitseconds=X rejects a search with
+//	zoekt.ErrOverloaded if it waits more than Xs to be admitted to its
+//	scheduling class. Regardless, a search waits at most half its remaining
+//	time (MaxWallTime).
+//
+// Note: the defaults should not need tuning. These tuneables exist so
+// operators can react to production incidents without a new release. If one
+// stays set for long, prefer improving the defaults.
 var zoektSched = parseTuneables(os.Getenv("ZOEKTSCHED"))
+
+// schedQueueWait is the queuewaitseconds tuneable. Zero means no limit.
+var schedQueueWait = time.Duration(zoektSched["queuewaitseconds"]) * time.Second
+
+// withAdmissionDeadline returns a context for waiting on the scheduler. It
+// expires with cause zoekt.ErrOverloaded once half of ctx's remaining time
+// has passed, so an admitted search keeps enough time to do useful work
+// instead of being admitted only to time out, or once queueWait has passed if
+// that is sooner. queueWait of zero means no limit.
+func withAdmissionDeadline(ctx context.Context, queueWait time.Duration) (context.Context, context.CancelFunc) {
+	limit := queueWait
+	if deadline, ok := ctx.Deadline(); ok {
+		if half := time.Until(deadline) / 2; limit == 0 || half < limit {
+			limit = half
+		}
+	}
+	if limit == 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeoutCause(ctx, limit, zoekt.ErrOverloaded)
+}
 
 // newScheduler returns a scheduler for use in searches. It will return a
 // multiScheduler unless that has been disabled with the environment variable
 // SCHED_DISABLE. If so it will an equivalent scheduler as upstream zoekt.
 func newScheduler(capacity int64) scheduler {
 	if zoektSched["disable"] == 1 {
-		log.Println("ZOEKTSCHED=disable=1 specified. Using old zoekt scheduler.")
+		slog.Info("ZOEKTSCHED disable=1 specified, using old zoekt scheduler")
 		return &semaphoreScheduler{
 			throttle: semaphore.NewWeighted(capacity),
 			capacity: capacity,
@@ -84,8 +114,9 @@ func newScheduler(capacity int64) scheduler {
 // We use semaphores to limit the number of running processes. A process
 // represents something which has acquired from the semaphore. An exclusive
 // process acquires the full semaphore. Every process is either fast or slow. A
-// process starts as fast, but is downgraded to slow after a period of time.
-// time. Downgrading relies on a process co-operatively deciding to downgrade.
+// batch process starts as slow; otherwise it starts as fast and is downgraded
+// to slow after a period of time. Downgrading relies on a process
+// co-operatively deciding to downgrade.
 //
 // We intentionally keep the algorithm simple, but have a general interface to
 // allow improvements as we learn more.
@@ -104,7 +135,7 @@ func newMultiScheduler(capacity int64) *multiScheduler {
 		// Burst up to 1/4 of interactive capacity for batch.
 		batchdiv = 4
 	} else {
-		log.Printf("ZOEKTSCHED=batchdiv=%d specified. Batch queue size 1/%d of %d.", batchdiv, batchdiv, capacity)
+		slog.Info("custom ZOEKTSCHED batchdiv", "batchdiv", batchdiv, "capacity", capacity)
 	}
 
 	batchCap := capacity / int64(batchdiv)
@@ -116,7 +147,7 @@ func newMultiScheduler(capacity int64) *multiScheduler {
 	if interactiveseconds == 0 {
 		interactiveseconds = 5
 	} else {
-		log.Printf("ZOEKTSCHED=interactiveseconds=%d specified. Search requests will move to batch queue after %d seconds.", interactiveseconds, interactiveseconds)
+		slog.Info("custom ZOEKTSCHED interactiveseconds", "interactive_seconds", interactiveseconds)
 	}
 
 	return &multiScheduler{
@@ -128,7 +159,20 @@ func newMultiScheduler(capacity int64) *multiScheduler {
 }
 
 // Acquire implements scheduler.Acquire.
-func (s *multiScheduler) Acquire(ctx context.Context) (*process, error) {
+func (s *multiScheduler) Acquire(ctx context.Context, class zoekt.SchedulingClass) (*process, error) {
+	if class == zoekt.SchedulingClassBatch {
+		// The caller has already decided this request can tolerate batch
+		// latency. Admit it directly to batch so it never consumes interactive
+		// capacity. It also needs no yield timer: it is already in the queue an
+		// interactive request would yield into.
+		if err := s.semBatch.Acquire(ctx); err != nil {
+			return nil, err
+		}
+		return &process{
+			releaseFunc: s.semBatch.Release,
+		}, nil
+	}
+
 	// There are two stages, interactive and batch. We first start by acquiring the interactive mode semaphore.
 	// At some point in the future (if this search request is expensive enough),
 	// yieldFunc will switch us to the batch mode semaphore.
@@ -180,7 +224,7 @@ type semaphoreScheduler struct {
 }
 
 // Acquire implements scheduler.Acquire.
-func (s *semaphoreScheduler) Acquire(ctx context.Context) (*process, error) {
+func (s *semaphoreScheduler) Acquire(ctx context.Context, _ zoekt.SchedulingClass) (*process, error) {
 	return s.acquire(ctx, 1)
 }
 
@@ -193,6 +237,9 @@ func (s *semaphoreScheduler) Exclusive() *process {
 
 func (s *semaphoreScheduler) acquire(ctx context.Context, weight int64) (*process, error) {
 	if err := s.throttle.Acquire(ctx, weight); err != nil {
+		if errors.Is(context.Cause(ctx), zoekt.ErrOverloaded) {
+			return nil, zoekt.ErrOverloaded
+		}
 		return nil, err
 	}
 	return &process{
@@ -237,20 +284,15 @@ func (p *process) Yield(ctx context.Context) error {
 		return nil
 	}
 
-	// We've just exceeded our timeslice.
-
-	// First, try to yield. This can return an error if our context expired.
-	err := p.yieldFunc(ctx)
-	if err != nil {
-		return err
-	}
-
-	// We've successfully yielded. Second, stop our timer and mark it nil so we don't call
-	// yieldFunc again.
+	// We've just exceeded our timeslice. Stop our timer and mark it nil so we
+	// only ever call yieldFunc once, even if it fails. Callers may ignore the
+	// error and keep calling Yield, and retrying with an expired context would
+	// fail again on every call.
 	p.yieldTimer.Stop()
 	p.yieldTimer = nil
 
-	return nil
+	// Try to yield. This can return an error if our context expired.
+	return p.yieldFunc(ctx)
 }
 
 // newDeadlineTimer returns a timer which fires after deadline. Once it fires
@@ -299,7 +341,7 @@ func (t *deadlineTimer) Stop() {
 func parseTuneables(v string) map[string]int {
 	m := map[string]int{}
 
-	for _, kv := range strings.Split(v, ",") {
+	for kv := range strings.SplitSeq(v, ",") {
 		if kv == "" {
 			continue
 		}
@@ -336,8 +378,10 @@ func parseTuneables(v string) map[string]int {
 //
 // We have counters for each possible reason a process finished:
 //
-//   - interactive timedout
+//   - interactive timedout (ctx expired while queued)
 //   - batch timedout
+//   - interactive shed (queued past its admission deadline)
+//   - batch shed
 //   - released
 //
 // We have separate gauges and counters for exclusive processes which index
@@ -363,6 +407,7 @@ type sema struct {
 	metricQueued        *gaugeCounter
 	metricRunning       *gaugeCounter
 	metricTimedoutTotal prometheus.Counter
+	metricShedTotal     prometheus.Counter
 }
 
 func newSema(capacity int64, typ string) *sema {
@@ -378,6 +423,7 @@ func newSema(capacity int64, typ string) *sema {
 			counter: metricSchedTotal.WithLabelValues(typ, "running"),
 		},
 		metricTimedoutTotal: metricSchedTotal.WithLabelValues(typ, "timedout"),
+		metricShedTotal:     metricSchedTotal.WithLabelValues(typ, "shed"),
 	}
 }
 
@@ -387,6 +433,10 @@ func (s *sema) Acquire(ctx context.Context) error {
 
 	err := s.sem.Acquire(ctx, 1)
 	if err != nil {
+		if errors.Is(context.Cause(ctx), zoekt.ErrOverloaded) {
+			s.metricShedTotal.Inc()
+			return zoekt.ErrOverloaded
+		}
 		s.metricTimedoutTotal.Inc()
 		return err
 	}

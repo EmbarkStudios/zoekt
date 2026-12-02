@@ -7,6 +7,8 @@ import (
 
 	"github.com/go-enry/go-enry/v2"
 	enrydata "github.com/go-enry/go-enry/v2/data"
+	"github.com/go-enry/go-enry/v2/data/rule"
+	"github.com/grafana/regexp"
 )
 
 // GetLanguageByNameOrAlias returns the standardized name for
@@ -30,7 +32,11 @@ func GetLanguageByNameOrAlias(nameOrAlias string) (lang string, ok bool) {
 		return lang, true
 	}
 
-	return enry.GetLanguageByAlias(alias)
+	lang, ok = enry.GetLanguageByAlias(alias)
+	if !ok {
+		return "", false
+	}
+	return legacyLanguageName(lang), true
 }
 
 // GetLanguageExtensions returns the list of file extensions for a given
@@ -47,6 +53,7 @@ func GetLanguageExtensions(language string) []string {
 		return langs
 	}
 
+	language = enryLanguageName(language)
 	ignoreExts, isNiche := nicheExtensionUsages[language]
 	// Force a copy to avoid accidentally modifying the global variable
 	exts := slices.Clone(enry.GetLanguageExtensions(language))
@@ -107,7 +114,23 @@ var sgExtraLangsForExts = map[string]string{
 }
 
 var sgExtraContentHeuristics = map[string]*enrydata.Heuristics{
-	".c": enrydata.ContentHeuristics[".h"],
+	// The ".h" rules, except that try and constexpr must be whole words: many
+	// C files have lines like "try_to_freeze();".
+	".c": {
+		rule.Or(
+			rule.MatchingLanguages("Objective-C"),
+			regexp.MustCompile(`(?m)^\s*(@(interface|class|protocol|property|end|synchronised|selector|implementation)\b|#import\s+.+\.h[">])`),
+		),
+		rule.Or(
+			rule.MatchingLanguages("C++"),
+			regexp.MustCompile(`(?m)^\s*#\s*include <(cstdint|string|vector|map|list|array|bitset|queue|stack|forward_list|unordered_map|unordered_set|(i|o|io)stream)>|^\s*template\s*<|^[ \t]*(try|constexpr)\b|^[ \t]*catch\s*\(|^[ \t]*(class|(using[ \t]+)?namespace)\s+\w+|^[ \t]*(private|public|protected):$|__has_cpp_attribute|__cplusplus >|std::\w+`),
+		),
+		rule.Always(rule.MatchingLanguages("C")),
+	},
+	".cls": {
+		rule.Or(rule.MatchingLanguages("TeX"), regexp.MustCompile(`\A[%\\]`)),
+		rule.Always(rule.MatchingLanguages("Apex")),
+	},
 }
 
 // overrideAmbiguousExtensionsMap represents extensions which are ambiguous according to

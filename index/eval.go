@@ -18,16 +18,20 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
-	enry_data "github.com/go-enry/go-enry/v2/data"
 	"github.com/grafana/regexp"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/internal/tenant"
+	"github.com/sourcegraph/zoekt/languages"
 	"github.com/sourcegraph/zoekt/query"
 )
 
@@ -89,7 +93,7 @@ func (d *indexData) simplify(in query.Q) query.Q {
 				// For index files that haven't been re-indexed by go-enry,
 				// fall back to file-based matching and continue even if this
 				// repo doesn't have the specific language present.
-				extsForLang := enry_data.ExtensionsByLanguage[r.Language]
+				extsForLang := languages.GetLanguageExtensions(r.Language)
 				if extsForLang != nil {
 					extFrags := make([]string, 0, len(extsForLang))
 					for _, ext := range extsForLang {
@@ -171,7 +175,7 @@ func (d *indexData) search(ctx, countCtx context.Context, q query.Q, opts *zoekt
 		if mode.exactRequested() {
 			return nil, nil, ctx.Err()
 		}
-		res.Stats.ShardsSkipped++
+		res.ShardsSkipped++
 		return &res, nil, nil
 	default:
 	}
@@ -182,13 +186,13 @@ func (d *indexData) search(ctx, countCtx context.Context, q query.Q, opts *zoekt
 	}
 
 	if opts.EstimateDocCount && !mode.exactRequested() {
-		res.Stats.ShardFilesConsidered = len(d.fileBranchMasks)
+		res.ShardFilesConsidered = len(d.fileBranchMasks)
 		return mode.finish(ctx, &res, opts)
 	}
 
 	q = query.Map(q, query.ExpandFileContent)
 
-	mt, err := d.newMatchTree(q, matchTreeOpt{})
+	mt, err := d.newMatchTree(q)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -200,13 +204,13 @@ func (d *indexData) search(ctx, countCtx context.Context, q query.Q, opts *zoekt
 	if err != nil {
 		return nil, nil, err
 	}
-	res.Stats.MatchTreeConstruction = timer.Elapsed()
+	res.MatchTreeConstruction = timer.Elapsed()
 	if mt == nil {
-		res.Stats.ShardsSkippedFilter++
+		res.ShardsSkippedFilter++
 		return mode.finish(ctx, &res, opts)
 	}
 
-	res.Stats.ShardsScanned++
+	res.ShardsScanned++
 
 	cp := &contentProvider{
 		id:    d,
@@ -219,6 +223,7 @@ func (d *indexData) search(ctx, countCtx context.Context, q query.Q, opts *zoekt
 		lastRepoID     uint16
 		repoMatchCount int
 	)
+
 	docCount := uint32(len(d.fileBranchMasks))
 	lastDoc := int(-1)
 
@@ -246,17 +251,15 @@ nextFileMatch:
 			}
 
 			// Skip documents that are tombstoned
-			if len(repoMetadata.FileTombstones) > 0 {
-				if _, tombstoned := repoMetadata.FileTombstones[string(d.fileName(nextDoc))]; tombstoned {
-					continue
-				}
+			if d.isDocTombstoned(nextDoc) {
+				continue
 			}
 
 			// Skip documents over ShardRepoMaxMatchCount if specified.
 			repoLimited = opts.ShardRepoMaxMatchCount > 0 &&
 				repoMatchCount >= opts.ShardRepoMaxMatchCount && repoID == lastRepoID
 			if mode.shouldSkipRepoLimited(repoLimited) {
-				res.Stats.FilesSkipped++
+				res.FilesSkipped++
 				continue
 			}
 
@@ -271,7 +274,11 @@ nextFileMatch:
 			return nil, nil, err
 		}
 		if stop {
-			res.Stats.FilesSkipped += int(docCount - nextDoc)
+			filesSkipped := int(docCount - nextDoc)
+			res.FilesSkipped += filesSkipped
+			if ctx.Err() != nil && !mode.legacyDone {
+				res.FilesSkippedDueToCancellation += filesSkipped
+			}
 			break nextFileMatch
 		}
 
@@ -283,7 +290,7 @@ nextFileMatch:
 			repoMatchCount = 0
 		}
 
-		res.Stats.FilesConsidered++
+		res.FilesConsidered++
 		mt.prepare(nextDoc)
 
 		cp.setDocument(nextDoc)
@@ -315,7 +322,7 @@ nextFileMatch:
 			return nil, nil, err
 		}
 		if stop {
-			res.Stats.FilesSkipped += int(docCount - nextDoc)
+			res.FilesSkipped += int(docCount - nextDoc)
 			break
 		}
 		if !collect {
@@ -338,7 +345,7 @@ nextFileMatch:
 	// Update stats based on work done during document search.
 	updateMatchTreeStats(mt, &res.Stats)
 
-	res.Stats.MatchTreeSearch = timer.Elapsed()
+	res.MatchTreeSearch = timer.Elapsed()
 
 	return mode.finish(ctx, &res, opts)
 }
@@ -352,6 +359,7 @@ func (d *indexData) renderFileMatch(nextDoc uint32, md zoekt.Repository, mt matc
 		Checksum:           d.getChecksum(nextDoc),
 		Language:           d.languageMap[d.getLanguage(nextDoc)],
 	}
+	branchMask := d.matchingBranchMask(nextDoc, mt, known)
 
 	if subRepo := d.subRepos[nextDoc]; subRepo > 0 {
 		if subRepo >= uint32(len(d.subRepoPaths[d.repos[nextDoc]])) {
@@ -361,10 +369,10 @@ func (d *indexData) renderFileMatch(nextDoc uint32, md zoekt.Repository, mt matc
 		fileMatch.SubRepositoryPath = path
 		subRepoMetadata := md.SubRepoMap[path]
 		fileMatch.SubRepositoryName = subRepoMetadata.Name
-		if idx := d.branchIndex(nextDoc); idx >= 0 {
+		if idx := branchIndex(branchMask); idx >= 0 {
 			fileMatch.Version = subRepoMetadata.Branches[idx].Version
 		}
-	} else if idx := d.branchIndex(nextDoc); idx >= 0 {
+	} else if idx := branchIndex(branchMask); idx >= 0 {
 		fileMatch.Version = md.Branches[idx].Version
 	}
 
@@ -380,7 +388,7 @@ func (d *indexData) renderFileMatch(nextDoc uint32, md zoekt.Repository, mt matc
 		d.scoreFile(&fileMatch, nextDoc, mt, known, opts)
 	}
 
-	fileMatch.Branches = d.gatherBranches(nextDoc, mt, known)
+	fileMatch.Branches = d.gatherBranches(nextDoc, branchMask)
 	sortMatchesByScore(fileMatch.LineMatches)
 	sortChunkMatchesByScore(fileMatch.ChunkMatches)
 	if opts.Whole {
@@ -499,8 +507,7 @@ func setScoreWeight(scoreWeight float64, cm []*candidateMatch) []*candidateMatch
 	return cm
 }
 
-func (d *indexData) branchIndex(docID uint32) int {
-	mask := d.fileBranchMasks[docID]
+func branchIndex(mask uint64) int {
 	idx := 0
 	for mask != 0 {
 		if mask&0x1 != 0 {
@@ -512,11 +519,10 @@ func (d *indexData) branchIndex(docID uint32) int {
 	return -1
 }
 
-// gatherBranches returns a list of branch names taking into account any branch
-// filters in the query. If the query contains a branch filter, it returns all
-// branches containing the docID and matching the branch filter. Otherwise, it
-// returns all branches containing docID.
-func (d *indexData) gatherBranches(docID uint32, mt matchTree, known map[matchTree]bool) []string {
+// matchingBranchMask returns the branches containing docID which matched a
+// branch filter in the query. If no branch filter matched, it returns all
+// branches containing docID.
+func (d *indexData) matchingBranchMask(docID uint32, mt matchTree, known map[matchTree]bool) uint64 {
 	var mask uint64
 	visitMatchAtoms(mt, known, func(mt matchTree) {
 		bq, ok := mt.(*branchQueryMatchTree)
@@ -530,7 +536,10 @@ func (d *indexData) gatherBranches(docID uint32, mt matchTree, known map[matchTr
 	if mask == 0 {
 		mask = d.fileBranchMasks[docID]
 	}
+	return mask
+}
 
+func (d *indexData) gatherBranches(docID uint32, mask uint64) []string {
 	var branches []string
 	id := uint64(1)
 	branchNames := d.branchNames[d.repos[docID]]
@@ -557,20 +566,36 @@ func (d *indexData) List(ctx context.Context, q query.Q, opts *zoekt.ListOptions
 			return true
 		}
 	} else {
+		// One match per repository is enough to list it. ShardMaxMatchCount
+		// counts the matches of all repositories in the shard, so the default
+		// would end the search before it reaches the later repositories of a
+		// compound shard.
 		sr, err := d.Search(ctx, q, &zoekt.SearchOptions{
 			ShardRepoMaxMatchCount: 1,
+			ShardMaxMatchCount:     math.MaxInt,
+			TotalMaxMatchCount:     math.MaxInt,
 		})
 		if err != nil {
 			return nil, err
 		}
 
-		foundRepos := make(map[string]struct{}, len(sr.Files))
+		foundRepoIDs := make(map[uint32]struct{}, len(sr.Files))
+		foundRepoNames := make(map[string]struct{})
 		for _, file := range sr.Files {
-			foundRepos[file.Repository] = struct{}{}
+			if file.RepositoryID == 0 {
+				// Older indexes and OSS users may not have repository IDs.
+				foundRepoNames[file.Repository] = struct{}{}
+			} else {
+				foundRepoIDs[file.RepositoryID] = struct{}{}
+			}
 		}
 
 		include = func(rle *zoekt.RepoListEntry) bool {
-			_, ok := foundRepos[rle.Repository.Name]
+			if rle.Repository.ID == 0 {
+				_, ok := foundRepoNames[rle.Repository.Name]
+				return ok
+			}
+			_, ok := foundRepoIDs[rle.Repository.ID]
 			return ok
 		}
 	}
@@ -638,12 +663,10 @@ func (d *indexData) List(ctx context.Context, q query.Q, opts *zoekt.ListOptions
 // or a andMatchTree (singleLine = false).
 func (d *indexData) regexpToMatchTreeRecursive(r *syntax.Regexp, minTextSize int, fileName bool, caseSensitive bool) (mt matchTree, isEqual bool, singleLine bool, err error) {
 	// TODO - we could perhaps transform Begin/EndText in '\n'?
-	// TODO - we could perhaps transform CharClass in (OrQuery )
-	// if there are just a few runes, and part of a OpConcat?
 	switch r.Op {
 	case syntax.OpLiteral:
 		s := string(r.Rune)
-		if len(s) >= minTextSize {
+		if len(r.Rune) >= minTextSize {
 			ignoreCase := syntax.FoldCase == (r.Flags & syntax.FoldCase)
 			mt, err := d.newSubstringMatchTree(&query.Substring{Pattern: s, FileName: fileName, CaseSensitive: !ignoreCase && caseSensitive})
 			return mt, true, !strings.Contains(s, "\n"), err
@@ -656,13 +679,44 @@ func (d *indexData) regexpToMatchTreeRecursive(r *syntax.Regexp, minTextSize int
 
 	case syntax.OpRepeat:
 		if r.Min == 1 {
-			return d.regexpToMatchTreeRecursive(r.Sub[0], minTextSize, fileName, caseSensitive)
+			// Like OpPlus for (x){1} and (x){1,}. A bounded (x){1,n} is
+			// not equivalent to x: it can't cover a run of more than n x's
+			// with a single match.
+			mt, isEq, singleLine, err := d.regexpToMatchTreeRecursive(r.Sub[0], minTextSize, fileName, caseSensitive)
+			return mt, isEq && (r.Max == 1 || r.Max == -1), singleLine, err
 		} else if r.Min > 1 {
 			// (x){2,} can't be expressed precisely by the matchTree
 			mt, _, singleLine, err := d.regexpToMatchTreeRecursive(r.Sub[0], minTextSize, fileName, caseSensitive)
 			return mt, false, singleLine, err
 		}
 	case syntax.OpConcat, syntax.OpAlternate:
+		if r.Op == syntax.OpConcat && literalNodes(r, maxLiteralNodes) <= maxLiteralNodes {
+			strs, ok := expandLiterals(r, maxLiteralExpansions, !caseSensitive)
+			for i := 0; ok && i < len(strs); i++ {
+				// The regexp reports the first alternative that matches, so it
+				// can differ when one string is a prefix of another. This only
+				// checks one concat on purpose: an outer alternation such as
+				// (?:[ab]cd|bcdef) can highlight a different span than the
+				// regexp, but it matches the same files.
+				ok = utf8.RuneCountInString(strs[i]) >= minTextSize && (i == 0 || !strings.HasPrefix(strs[i], strs[i-1]))
+			}
+			if ok {
+				qs := make([]matchTree, 0, len(strs))
+				singleLine = true
+				for _, s := range strs {
+					mt, err := d.newSubstringMatchTree(&query.Substring{Pattern: s, FileName: fileName, CaseSensitive: caseSensitive})
+					if err != nil {
+						return nil, false, false, err
+					}
+					qs = append(qs, mt)
+					singleLine = singleLine && !strings.Contains(s, "\n")
+				}
+				if len(qs) == 1 {
+					return qs[0], true, singleLine, nil
+				}
+				return &orMatchTree{qs}, true, singleLine, nil
+			}
+		}
 		var qs []matchTree
 		isEq := true
 		singleLine = true
@@ -713,6 +767,122 @@ func (d *indexData) regexpToMatchTreeRecursive(r *syntax.Regexp, minTextSize int
 		}
 	}
 	return &bruteForceMatchTree{}, false, false, nil
+}
+
+// maxLiteralExpansions caps the substrings a concat of short literals,
+// character classes and alternations is expanded into. maxLiteralNodes caps
+// the size of such a concat, so planning stays linear when concats nest; four
+// nodes per string covers an alternation of short concats.
+const (
+	maxLiteralExpansions = 16
+	maxLiteralNodes      = 4 * maxLiteralExpansions
+)
+
+// expandLiterals returns the strings r matches if r is made only of literals,
+// character classes, alternations, captures and concats, and matches at most
+// max strings. With ignoreCase, each rune becomes the smallest rune of its case
+// orbit, as syntax stores FoldCase literals. Without it, each rune of a
+// FoldCase literal of at most max runes, from (?i:e) or a class like [Ee],
+// expands to its orbit.
+func expandLiterals(r *syntax.Regexp, max int, ignoreCase bool) (strs []string, ok bool) {
+	switch r.Op {
+	case syntax.OpLiteral:
+		if ignoreCase {
+			return []string{strings.Map(minFold, string(r.Rune))}, true
+		}
+		if r.Flags&syntax.FoldCase == 0 {
+			return []string{string(r.Rune)}, true
+		}
+		if len(r.Rune) > max {
+			// Copying every string for each rune below is quadratic in len(r.Rune).
+			return nil, false
+		}
+		strs = []string{""}
+		for _, c := range r.Rune {
+			orbit := []string{string(c)}
+			for f := unicode.SimpleFold(c); f != c; f = unicode.SimpleFold(f) {
+				orbit = append(orbit, string(f))
+			}
+			if strs, ok = crossLiterals(strs, orbit, max); !ok {
+				return nil, false
+			}
+		}
+	case syntax.OpCharClass:
+		for i := 0; i < len(r.Rune); i += 2 {
+			if len(strs)+int(r.Rune[i+1]-r.Rune[i]) >= max {
+				return nil, false
+			}
+			for c := r.Rune[i]; c <= r.Rune[i+1]; c++ {
+				s := c
+				if ignoreCase {
+					s = minFold(c)
+				}
+				strs = append(strs, string(s))
+			}
+		}
+	case syntax.OpCapture:
+		return expandLiterals(r.Sub[0], max, ignoreCase)
+	case syntax.OpConcat, syntax.OpAlternate:
+		if r.Op == syntax.OpConcat {
+			strs = []string{""}
+		}
+		for _, sub := range r.Sub {
+			subStrs, ok := expandLiterals(sub, max, ignoreCase)
+			if !ok {
+				return nil, false
+			}
+			if r.Op == syntax.OpAlternate {
+				strs = append(strs, subStrs...)
+			} else if strs, ok = crossLiterals(strs, subStrs, max); !ok {
+				return nil, false
+			}
+		}
+	default:
+		return nil, false
+	}
+	slices.Sort(strs)
+	strs = slices.Compact(strs)
+	return strs, len(strs) > 0 && len(strs) <= max
+}
+
+// literalNodes counts r's nodes without allocating. It returns more than max
+// once there are more, or if r has an op expandLiterals doesn't expand.
+func literalNodes(r *syntax.Regexp, max int) int {
+	n := 1
+	switch r.Op {
+	case syntax.OpLiteral, syntax.OpCharClass:
+	case syntax.OpCapture, syntax.OpConcat, syntax.OpAlternate:
+		for i := 0; i < len(r.Sub) && n <= max; i++ {
+			n += literalNodes(r.Sub[i], max-n)
+		}
+	default:
+		n = max + 1
+	}
+	return n
+}
+
+// crossLiterals returns every string of a followed by one of b, if there are
+// at most max.
+func crossLiterals(a, b []string, max int) ([]string, bool) {
+	if len(a)*len(b) > max {
+		return nil, false
+	}
+	out := make([]string, 0, len(a)*len(b))
+	for _, x := range a {
+		for _, y := range b {
+			out = append(out, x+y)
+		}
+	}
+	return out, true
+}
+
+// minFold returns the smallest rune of c's case orbit.
+func minFold(c rune) rune {
+	m := c
+	for f := unicode.SimpleFold(c); f != c; f = unicode.SimpleFold(f) {
+		m = min(m, f)
+	}
+	return m
 }
 
 type timer struct {

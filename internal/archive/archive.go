@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,8 +39,9 @@ func (a *tarArchive) Next() (*File, error) {
 			return nil, err
 		}
 
-		// We only care about files
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		// We only care about files. tar.Reader reports legacy TypeRegA
+		// entries as TypeReg.
+		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 
@@ -114,7 +116,7 @@ func newZipArchive(r io.Reader, closer io.Closer) (*zipArchive, error) {
 func detectContentType(r io.Reader) (string, io.Reader, error) {
 	var buf [512]byte
 	n, err := io.ReadFull(r, buf[:])
-	if err != nil && err != io.ErrUnexpectedEOF {
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return "", nil, err
 	}
 

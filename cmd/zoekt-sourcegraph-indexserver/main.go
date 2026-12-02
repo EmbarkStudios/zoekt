@@ -27,6 +27,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"log/slog"
 	"math"
 	"math/rand"
 	"net"
@@ -44,13 +45,13 @@ import (
 	"sync"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/retry"
 	"github.com/peterbourgon/ff/v3/ffcli"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	sglog "github.com/sourcegraph/log"
 	"github.com/sourcegraph/mountinfo"
 
 	"github.com/sourcegraph/zoekt"
@@ -62,6 +63,7 @@ import (
 	"github.com/sourcegraph/zoekt/grpc/messagesize"
 	"github.com/sourcegraph/zoekt/index"
 	"github.com/sourcegraph/zoekt/internal/debugserver"
+	"github.com/sourcegraph/zoekt/internal/logging"
 	"github.com/sourcegraph/zoekt/internal/profiler"
 	"github.com/sourcegraph/zoekt/internal/tenant"
 
@@ -169,8 +171,7 @@ var (
 	})
 )
 
-// 1 MB; match https://sourcegraph.sgdev.org/github.com/sourcegraph/sourcegraph/-/blob/cmd/symbols/internal/symbols/search.go#L22
-// NOTE: if you change this, you must also update gitIndex to use the same value when fetching the repo.
+// 1 MB; match https://sourcegraph.sourcegraph.com/r/github.com/sourcegraph/sourcegraph/-/blob/cmd/searcher/internal/search/store.go?L32
 const MaxFileSize = 1 << 20
 
 // set of repositories that we want to capture separate indexing metrics for
@@ -189,7 +190,7 @@ const (
 // Server is the main functionality of zoekt-sourcegraph-indexserver. It
 // exists to conveniently use all the options passed in via func main.
 type Server struct {
-	logger sglog.Logger
+	logger *slog.Logger
 
 	Sourcegraph Sourcegraph
 
@@ -213,7 +214,7 @@ type Server struct {
 	// CPUCount is the number of CPUs to use for indexing shards.
 	CPUCount int
 
-	queue Queue
+	queue *Queue
 
 	// muIndexDir protects the index directory from concurrent access.
 	muIndexDir indexMutex
@@ -243,18 +244,17 @@ type Server struct {
 	indexserverv1.UnimplementedSourcegraphIndexserverServiceServer
 }
 
-var (
-	debugLog = log.New(io.Discard, "[DEBUG] ", log.LstdFlags)
-	infoLog  = log.New(os.Stderr, "[INFO] ", log.LstdFlags)
-	errorLog = log.New(os.Stderr, "[ERROR] ", log.LstdFlags)
-)
-
 // our index commands should output something every 100mb they process.
 //
 // 2020-11-24 Keegan. "This should be rather quick so 5m is more than enough
 // time."  famous last words. A client was indexing a monorepo with 42
 // cores... 5m was not enough.
 const noOutputTimeout = 30 * time.Minute
+
+const (
+	maxFailureMessageBytes         = 12 * 1024
+	failureMessageTruncationMarker = "\n\n[Error message truncated]\n\n"
+)
 
 func (s *Server) loggedRun(tr trace.Trace, cmd *exec.Cmd) (err error) {
 	out := &synchronizedBuffer{}
@@ -273,7 +273,7 @@ func (s *Server) loggedRun(tr trace.Trace, cmd *exec.Cmd) (err error) {
 		}
 	}()
 
-	s.logger.Debug("logged run", sglog.Strings("args", cmd.Args))
+	s.logger.Debug("logged run", slog.Any("args", cmd.Args))
 
 	if err := cmd.Start(); err != nil {
 		return err
@@ -295,12 +295,12 @@ func (s *Server) loggedRun(tr trace.Trace, cmd *exec.Cmd) (err error) {
 			// Periodically check if we have had output. If not kill the process.
 			if out.Len() != lastLen {
 				lastLen = out.Len()
-				infoLog.Printf("still running %s", cmd.Args)
+				slog.Info("still running", "args", cmd.Args)
 			} else {
 				// Send quit (C-\) first so we get a stack dump.
-				infoLog.Printf("no output for %s, quitting %s", noOutputTimeout, cmd.Args)
+				slog.Info("no output, quitting", "timeout", noOutputTimeout, "args", cmd.Args)
 				if err := cmd.Process.Signal(unix.SIGQUIT); err != nil {
-					errorLog.Println("quit failed:", err)
+					slog.Error("quit failed", "error", err)
 				}
 
 				// send sigkill if still running in 10s
@@ -308,9 +308,9 @@ func (s *Server) loggedRun(tr trace.Trace, cmd *exec.Cmd) (err error) {
 			}
 
 		case <-kill:
-			infoLog.Printf("still running, killing %s", cmd.Args)
+			slog.Info("still running, killing", "args", cmd.Args)
 			if err := cmd.Process.Kill(); err != nil {
-				errorLog.Println("kill failed:", err)
+				slog.Error("kill failed", "error", err)
 			}
 
 		case err := <-errC:
@@ -376,40 +376,64 @@ func isIndexingPaused(indexDir string) (bool, string) {
 
 // Run the sync loop. This blocks forever.
 func (s *Server) Run() {
-	removeIncompleteShards(s.IndexDir)
+	removeStaleShardFiles(s.IndexDir)
 
 	// Start a goroutine which updates the queue with commits to index.
 	go func() {
+		var cleanupSchedule cleanupScheduler
 		// We update the list of indexed repos every Interval. To speed up manual
 		// testing we also listen for SIGUSR1 to trigger updates.
 		// "pkill -SIGUSR1 zoekt-sourcegra"
 		for range jitterTicker(s.Interval, unix.SIGUSR1) {
 			if paused, msg := isIndexingPaused(s.IndexDir); paused {
-				infoLog.Printf("%s", msg)
+				slog.Info("indexing paused", "reason", msg)
 				continue
 			}
 
 			repos, err := s.Sourcegraph.List(context.Background(), listIndexed(s.IndexDir))
 			if err != nil {
-				errorLog.Printf("error listing repos: %s", err)
+				slog.Error("failed to list repos", "error", err)
 				continue
 			}
 
-			debugLog.Printf("updating index queue with %d repositories", len(repos.IDs))
+			slog.Debug("updating index queue", "count", len(repos.IDs))
 
 			// Stop indexing repos we don't need to track anymore
 			removed := s.queue.MaybeRemoveMissing(repos.IDs)
 			metricNumStoppedTrackingTotal.Add(float64(len(removed)))
 			if len(removed) > 0 {
-				infoLog.Printf("stopped tracking %d repositories: %s", len(removed), formatListUint32(removed, 5))
+				slog.Info("stopped tracking repositories", "count", len(removed), "ids", formatListUint32(removed, 5))
 			}
 
 			cleanupDone := make(chan struct{})
 			go func() {
 				defer close(cleanupDone)
-				s.muIndexDir.Global(func() {
-					cleanup(s.IndexDir, repos.IDs, time.Now(), s.shardMerging)
+				var timings phaseTimings
+				var fields []slog.Attr
+				var lockWait, workDuration time.Duration
+				start := time.Now()
+				timings.next("lock_wait")
+				cleanupSchedule.run(&s.muIndexDir, func() {
+					workStart := time.Now()
+					lockWait = workStart.Sub(start)
+					cleanup(s.IndexDir, repos.IDs, time.Now(), s.shardMerging, &timings)
+					timings.next("git_cache")
+					if err := gitCache.cleanup(repos.IDs, time.Now()); err != nil {
+						s.logger.Error("failed to clean git clone cache", slog.Any("error", err))
+					}
+					fields = timings.finish()
+					workDuration = time.Since(workStart)
 				})
+				if fields == nil { // Cleanup was skipped: cooldown, or the lock was busy.
+					return
+				}
+				fields = append(fields, slog.Duration("lock_held", workDuration))
+				// Log outside the lock. Slow waits matter even when cleanup itself is fast.
+				if lockWait > 5*time.Second || workDuration > 5*time.Second {
+					s.logger.LogAttrs(context.Background(), slog.LevelInfo, "cleanup finished", fields...)
+				} else {
+					s.logger.LogAttrs(context.Background(), slog.LevelDebug, "cleanup finished", fields...)
+				}
 			}()
 
 			repos.IterateIndexOptions(s.queue.AddOrUpdate)
@@ -487,7 +511,7 @@ func (s *Server) processQueue() {
 		opts := item.Opts
 		args := s.indexArgs(opts)
 
-		ran := s.muIndexDir.With(opts.Name, func() {
+		ran := s.muIndexDir.With(opts.Name, opts.RepoID, func() {
 			// only record time taken once we hold the lock. This avoids us
 			// recording time taken while merging/cleanup runs.
 			start := time.Now()
@@ -501,7 +525,7 @@ func (s *Server) processQueue() {
 			metricIndexingDelay.WithLabelValues(string(state), repoNameForMetric(opts.Name)).Observe(indexDelay.Seconds())
 
 			if err != nil {
-				errorLog.Printf("error indexing %s: %s", args.String(), err)
+				slog.Error("failed to index", append(slogArgs(args), "error", err)...)
 			}
 
 			switch state {
@@ -511,15 +535,15 @@ func (s *Server) processQueue() {
 					branches = append(branches, fmt.Sprintf("%s=%s", b.Name, b.Version))
 				}
 				s.logger.Info("updated index",
-					sglog.Int("tenant", args.TenantID),
-					sglog.String("repo", args.Name),
-					sglog.Uint32("id", args.RepoID),
-					sglog.Strings("branches", branches),
-					sglog.Duration("duration", elapsed),
-					sglog.Duration("index_delay", indexDelay),
+					slog.Int("tenant", args.TenantID),
+					slog.String("repo", args.Name),
+					slog.Uint64("id", uint64(args.RepoID)),
+					slog.Any("branches", branches),
+					slog.Duration("duration", elapsed),
+					slog.Duration("index_delay", indexDelay),
 				)
 			case indexStateSuccessMeta:
-				infoLog.Printf("updated meta %s in %v", args.String(), elapsed)
+				slog.Info("updated meta", append(slogArgs(args), "duration", elapsed)...)
 			}
 			s.queue.SetIndexed(opts, state)
 		})
@@ -528,7 +552,7 @@ func (s *Server) processQueue() {
 			// Someone else is processing the repository. We can just skip this job
 			// since the repository will be added back to the queue and we will
 			// converge to the correct behaviour.
-			debugLog.Printf("index job for repository already running: %s", args)
+			slog.Debug("index job for repository already running", slogArgs(args)...)
 			continue
 		}
 	}
@@ -614,6 +638,14 @@ func (s *Server) index(ctx context.Context, args *indexArgs) (state indexState, 
 		return indexStateFail, tenant.ErrMissingTenant
 	}
 
+	// Reclaim opt-outs even when the shard is already current and indexing
+	// below would be a no-op. Cached Git data is not part of index identity.
+	if !args.CacheGitRepo || len(args.Branches) == 0 {
+		if err := gitCache.remove(args); err != nil {
+			return indexStateFail, err
+		}
+	}
+
 	tr.LazyPrintf("branches: %v", args.Branches)
 
 	if len(args.Branches) == 0 {
@@ -644,25 +676,25 @@ func (s *Server) index(ctx context.Context, args *indexArgs) (state indexState, 
 
 		switch incrementalState {
 		case index.IndexStateEqual:
-			debugLog.Printf("%s index already up to date. Shard=%s", args.String(), fn)
+			slog.Debug("index already up to date", append(slogArgs(args), "shard", fn)...)
 			return indexStateNoop, nil
 
 		case index.IndexStateMeta:
-			infoLog.Printf("updating index.meta %s", args.String())
+			slog.Info("updating index.meta", slogArgs(args)...)
 
 			// TODO(stefan) handle mergeMeta for tenant id.
 			if err := mergeMeta(bo); err != nil {
-				errorLog.Printf("falling back to full update: failed to update index.meta %s: %s", args.String(), err)
+				slog.Error("failed to update index.meta, falling back to full update", append(slogArgs(args), "error", err)...)
 			} else {
 				return indexStateSuccessMeta, nil
 			}
 
 		case index.IndexStateCorrupt:
-			infoLog.Printf("falling back to full update: corrupt index: %s", args.String())
+			slog.Info("corrupt index, falling back to full update", slogArgs(args)...)
 		}
 	}
 
-	infoLog.Printf("updating index %s reason=%s", args.String(), reason)
+	slog.Info("updating index", append(slogArgs(args), "reason", reason)...)
 
 	metricIndexingTotal.Inc()
 	c := gitIndexConfig{
@@ -676,18 +708,25 @@ func (s *Server) index(ctx context.Context, args *indexArgs) (state indexState, 
 		timeout: s.timeout,
 	}
 
+	logIndexStatusUpdateError := func(err error) {
+		s.logger.Error("failed to update index status",
+			slog.String("repo", args.Name),
+			slog.Uint64("id", uint64(args.RepoID)),
+			slogBranches("branches", args.Branches),
+			slog.Any("error", err),
+		)
+	}
+
 	err = gitIndex(ctx, c, args, s.Sourcegraph, s.logger)
 	if err != nil {
+		if statusErr := updateIndexStatusOnSourcegraph(c, args, s.Sourcegraph, err); statusErr != nil {
+			logIndexStatusUpdateError(statusErr)
+		}
 		return indexStateFail, err
 	}
 
-	if err := updateIndexStatusOnSourcegraph(c, args, s.Sourcegraph); err != nil {
-		s.logger.Error("failed to update index status",
-			sglog.String("repo", args.Name),
-			sglog.Uint32("id", args.RepoID),
-			sglogBranches("branches", args.Branches),
-			sglog.Error(err),
-		)
+	if err := updateIndexStatusOnSourcegraph(c, args, s.Sourcegraph, nil); err != nil {
+		logIndexStatusUpdateError(err)
 	}
 
 	return indexStateSuccess, nil
@@ -695,21 +734,49 @@ func (s *Server) index(ctx context.Context, args *indexArgs) (state indexState, 
 
 // updateIndexStatusOnSourcegraph pushes the current state to sourcegraph so
 // it can update the zoekt_repos table.
-func updateIndexStatusOnSourcegraph(c gitIndexConfig, args *indexArgs, sg Sourcegraph) error {
-	// We need to read from disk for IndexTime.
-	_, metadata, ok, err := c.findRepositoryMetadata(args)
-	if err != nil {
-		return fmt.Errorf("failed to read metadata for new/updated index: %w", err)
-	}
-	if !ok {
-		return errors.New("failed to find metadata for new/updated index")
+func updateIndexStatusOnSourcegraph(c gitIndexConfig, args *indexArgs, sg Sourcegraph, indexErr error) error {
+	state := configv1.UpdateIndexStatusRequest_Repository_STATE_SUCCESS
+	var failureMessage string
+	var indexTimeUnix int64
+	var skippedFiles *zoekt.SkippedFiles
+	if indexErr != nil {
+		state = configv1.UpdateIndexStatusRequest_Repository_STATE_FAILURE
+		failureMessage = truncateFailureMessageForSourcegraph(indexErr.Error())
+
+		// On failure, metadata may not exist yet. Include index time if we can,
+		// but do not block reporting the failure status.
+		if _, metadata, ok, err := c.findRepositoryMetadata(args); err == nil && ok {
+			indexTimeUnix = metadata.IndexTime.Unix()
+		}
+	} else {
+		// We need to read from disk for IndexTime.
+		_, metadata, ok, err := c.findRepositoryMetadata(args)
+		if err != nil {
+			return fmt.Errorf("failed to read metadata for new/updated index: %w", err)
+		}
+		if !ok {
+			return errors.New("failed to find metadata for new/updated index")
+		}
+		indexTimeUnix = metadata.IndexTime.Unix()
+
+		// The counts are secondary, so leave them unset rather than fail the
+		// status update.
+		if sum, err := sumSkippedFiles(args.BuildOptions()); err != nil {
+			slog.Error("failed to read skipped-file counts", append(slogArgs(args), "error", err)...)
+		} else {
+			skippedFiles = &sum
+		}
 	}
 
 	status := []indexStatus{{
-		RepoID:        args.RepoID,
-		Branches:      args.Branches,
-		IndexTimeUnix: metadata.IndexTime.Unix(),
+		RepoID:         args.RepoID,
+		Branches:       args.Branches,
+		IndexTimeUnix:  indexTimeUnix,
+		State:          state,
+		FailureMessage: failureMessage,
+		SkippedFiles:   skippedFiles,
 	}}
+
 	if err := sg.UpdateIndexStatus(status); err != nil {
 		return fmt.Errorf("failed to update sourcegraph with status: %w", err)
 	}
@@ -717,12 +784,89 @@ func updateIndexStatusOnSourcegraph(c gitIndexConfig, args *indexArgs, sg Source
 	return nil
 }
 
-func sglogBranches(key string, branches []zoekt.RepositoryBranch) sglog.Field {
+// sumSkippedFiles sums the skipped-file counts of the repository over all of
+// its shards. Shards written before Zoekt recorded the counts add zero.
+//
+// After a delta build, the sum can be too high until the next full build: the
+// older shards still count the skipped files at paths the delta build changed,
+// and the delta shard counts those paths again for every branch.
+func sumSkippedFiles(o *index.Options) (zoekt.SkippedFiles, error) {
+	var sum zoekt.SkippedFiles
+	for _, shard := range o.FindAllShards() {
+		repos, _, err := index.ReadMetadataPathAlive(shard)
+		if err != nil {
+			return zoekt.SkippedFiles{}, fmt.Errorf("reading metadata for shard %q: %w", shard, err)
+		}
+		for _, r := range repos {
+			if r.ID == o.RepositoryDescription.ID {
+				sum.Add(&r.SkippedFiles)
+			}
+		}
+	}
+	return sum, nil
+}
+
+func truncateFailureMessageForSourcegraph(s string) string {
+	if len(s) <= maxFailureMessageBytes {
+		return s
+	}
+
+	budget := maxFailureMessageBytes - len(failureMessageTruncationMarker)
+	headBytes := budget / 2
+	tailBytes := budget - headBytes
+
+	return utf8PrefixBytes(s, headBytes) + failureMessageTruncationMarker + utf8SuffixBytes(s, tailBytes)
+}
+
+func utf8PrefixBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	if maxBytes <= 0 {
+		return ""
+	}
+
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+
+	return s[:maxBytes]
+}
+
+func utf8SuffixBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	if maxBytes <= 0 {
+		return ""
+	}
+
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+
+	return s[start:]
+}
+
+func slogBranches(key string, branches []zoekt.RepositoryBranch) slog.Attr {
 	ss := make([]string, len(branches))
 	for i, b := range branches {
 		ss[i] = fmt.Sprintf("%s=%s", b.Name, b.Version)
 	}
-	return sglog.Strings(key, ss)
+	return slog.Any(key, ss)
+}
+
+// slogArgs returns the slog attributes identifying the repository of an
+// index job. They match the fields of the "updated index" log.
+func slogArgs(args *indexArgs) []any {
+	var branches []string
+	for _, b := range args.Branches {
+		branches = append(branches, fmt.Sprintf("%s=%s", b.Name, b.Version))
+	}
+	return []any{"repo", args.Name, "id", args.RepoID, "branches", branches}
 }
 
 func (s *Server) indexArgs(opts IndexOptions) *indexArgs {
@@ -732,7 +876,6 @@ func (s *Server) indexArgs(opts IndexOptions) *indexArgs {
 		IndexDir:     s.IndexDir,
 		Parallelism:  parallelism,
 		Incremental:  true,
-		FileLimit:    MaxFileSize,
 		ShardMerging: s.shardMerging,
 	}
 }
@@ -854,12 +997,12 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	// ?id=
 	indexMsg := ""
 	if v := values.Get("id"); v != "" {
-		id, err := strconv.Atoi(v)
+		id, err := zoekt.ParseRepoID(v)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		indexMsg, _ = s.forceIndex(r.Context(), uint32(id))
+		indexMsg, _ = s.forceIndex(r.Context(), id)
 	}
 
 	// ?show_repos=
@@ -908,13 +1051,18 @@ func (s *Server) handleReindex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, err := strconv.Atoi(r.Form.Get("repo"))
+	v := r.Form.Get("repo")
+	if v == "" {
+		http.Error(w, "missing repo parameter", http.StatusBadRequest)
+		return
+	}
+	id, err := zoekt.ParseRepoID(v)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	go func() { s.forceIndex(r.Context(), uint32(id)) }()
+	go func() { s.forceIndex(context.Background(), id) }()
 
 	// 202 Accepted
 	w.WriteHeader(http.StatusAccepted)
@@ -957,7 +1105,7 @@ func (s *Server) handleDebugList(w http.ResponseWriter, r *http.Request) {
 		}
 		_, err = fmt.Fprintf(tw, "%d\t%s\n", id, name)
 		if err != nil {
-			debugLog.Printf("handleDebugList: %s\n", err.Error())
+			slog.Debug("failed to write debug list entry", "error", err)
 		}
 	}
 	s.queue.mu.Unlock()
@@ -1020,7 +1168,7 @@ func (s *Server) handleDebugIndexed(w http.ResponseWriter, r *http.Request) {
 		}
 		_, err = fmt.Fprintf(tw, "%d\t%s\n", id, name)
 		if err != nil {
-			debugLog.Printf("handleDebugIndexed: %s\n", err.Error())
+			slog.Debug("failed to write debug indexed entry", "error", err)
 		}
 	}
 	s.queue.mu.Unlock()
@@ -1062,7 +1210,7 @@ func (s *Server) forceIndex(ctx context.Context, id uint32) (string, error) {
 	args.Incremental = false // force re-index
 
 	var state indexState
-	ran := s.muIndexDir.With(opts.Name, func() {
+	ran := s.muIndexDir.With(opts.Name, opts.RepoID, func() {
 		state, err = s.index(ctx, args)
 	})
 	if !ran {
@@ -1083,7 +1231,7 @@ func (s *Server) DeleteAllData(ctx context.Context, _ *indexserverv1.DeleteAllDa
 	if err != nil {
 		return nil, err
 	}
-	s.logger.Warn("DeleteAllData", sglog.Int("tenant_id", tnt.ID()))
+	s.logger.Warn("DeleteAllData", slog.Int("tenant_id", tnt.ID()))
 
 	var merr error
 	s.muIndexDir.Global(func() {
@@ -1101,11 +1249,11 @@ func (s *Server) DeleteAllData(ctx context.Context, _ *indexserverv1.DeleteAllDa
 
 			err := cmd.Run()
 			if err != nil {
-				errorLog.Printf("explode failed: %v (stderr: %s)", err, stderrBuf.String())
+				slog.Error("explode failed", "error", err, "stderr", stderrBuf.String())
 				return err
 			}
 
-			infoLog.Printf("exploded shard: %s", stdoutBuf.String())
+			slog.Info("exploded shard", "stdout", stdoutBuf.String())
 
 			return nil
 		}); err != nil {
@@ -1118,6 +1266,9 @@ func (s *Server) DeleteAllData(ctx context.Context, _ *indexserverv1.DeleteAllDa
 			merr = multierr.Append(merr, err)
 		}
 		if err := purgeTenantShards(ctx, filepath.Join(s.IndexDir, ".trash")); err != nil {
+			merr = multierr.Append(merr, err)
+		}
+		if err := gitCache.removeTenant(tnt.ID()); err != nil {
 			merr = multierr.Append(merr, err)
 		}
 	})
@@ -1141,7 +1292,7 @@ func listIndexed(indexDir string) []uint32 {
 //
 // If main is true we will delete older temp directories left around. main is
 // false when this is a debug command.
-func setupTmpDir(logger sglog.Logger, main bool, index string) error {
+func setupTmpDir(logger *slog.Logger, main bool, index string) error {
 	// change the target tmp directory depending on if it's our main daemon or a
 	// debug sub command.
 	dir := ".indexserver.debug.tmp"
@@ -1152,10 +1303,10 @@ func setupTmpDir(logger sglog.Logger, main bool, index string) error {
 	tmpRoot := filepath.Join(index, dir)
 
 	if main {
-		logger.Info("removing tmp dir", sglog.String("tmpRoot", tmpRoot))
+		logger.Info("removing tmp dir", slog.String("tmpRoot", tmpRoot))
 		err := os.RemoveAll(tmpRoot)
 		if err != nil {
-			logger.Error("failed to remove tmp dir", sglog.String("tmpRoot", tmpRoot), sglog.Error(err))
+			logger.Error("failed to remove tmp dir", slog.String("tmpRoot", tmpRoot), slog.Any("error", err))
 		}
 	}
 
@@ -1198,11 +1349,6 @@ func printShardStats(fn string) error {
 	return index.PrintNgramStats(iFile)
 }
 
-func srcLogLevelIsDebug() bool {
-	lvl := os.Getenv(sglog.EnvLogLevel)
-	return strings.EqualFold(lvl, "dbug") || strings.EqualFold(lvl, "debug")
-}
-
 func getEnvWithDefaultBool(k string, defaultVal bool) bool {
 	v := os.Getenv(k)
 	if v == "" {
@@ -1232,7 +1378,7 @@ func getEnvWithDefaultInt(k string, defaultVal int) int {
 	if v == "" {
 		return defaultVal
 	}
-	i, err := strconv.Atoi(k)
+	i, err := strconv.Atoi(v)
 	if err != nil {
 		log.Fatalf("error parsing ENV %s to int: %s", k, err)
 	}
@@ -1249,18 +1395,6 @@ func getEnvWithDefaultUint64(k string, defaultVal uint64) uint64 {
 		log.Fatalf("error parsing ENV %s to uint64: %s", k, err)
 	}
 	return i
-}
-
-func getEnvWithDefaultFloat64(k string, defaultVal float64) float64 {
-	v := os.Getenv(k)
-	if v == "" {
-		return defaultVal
-	}
-	f, err := strconv.ParseFloat(v, 64)
-	if err != nil {
-		log.Fatalf("error parsing ENV %s to float64: %s", k, err)
-	}
-	return f
 }
 
 func getEnvWithDefaultString(k string, defaultVal string) string {
@@ -1286,7 +1420,7 @@ func getEnvWithDefaultDuration(k string, defaultVal time.Duration) time.Duration
 
 func getEnvWithDefaultEmptySet(k string) map[string]struct{} {
 	set := map[string]struct{}{}
-	for _, v := range strings.Split(os.Getenv(k), ",") {
+	for v := range strings.SplitSeq(os.Getenv(k), ",") {
 		v = strings.TrimSpace(v)
 		if v != "" {
 			set[v] = struct{}{}
@@ -1307,7 +1441,7 @@ func joinStringSet(set map[string]struct{}, sep string) string {
 func setShardsCounter(indexDir string) {
 	fns, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
 	if err != nil {
-		errorLog.Printf("setShardsCounter: %s\n", err)
+		slog.Error("failed to list shards for counter", "error", err)
 		return
 	}
 	metricNumberShards.Set(float64(len(fns)))
@@ -1406,9 +1540,10 @@ func startServer(conf rootConfig) error {
 		s.addDebugHandlers(mux)
 
 		go func() {
-			debugLog.Printf("serving HTTP on %s", conf.listen)
-			mux := grpcutil.MultiplexGRPC(newGRPCServer(sglog.Scoped("indexserver"), s), mux)
-			log.Fatal(http.ListenAndServe(conf.listen, mux))
+			slog.Debug("serving http", "addr", conf.listen)
+			mux := grpcutil.MultiplexGRPC(newGRPCServer(logging.Scoped(slog.Default(), "indexserver"), s), mux)
+			srv := &http.Server{Addr: conf.listen, Handler: mux, Protocols: grpcutil.Protocols()}
+			log.Fatal(srv.ListenAndServe())
 		}()
 
 		// Serve mux on a unix domain socket on a best-effort-basis so that
@@ -1439,10 +1574,10 @@ func startServer(conf rootConfig) error {
 				if err := os.Chmod(socket, 0o777); err != nil {
 					return fmt.Errorf("failed to change permission of socket %s: %w", socket, err)
 				}
-				debugLog.Printf("serving HTTP on %s", socket)
+				slog.Debug("serving http on socket", "path", socket)
 				return http.Serve(l, mux)
 			}
-			debugLog.Print(serveHTTPOverSocket())
+			slog.Debug("stopped serving http on socket", "error", serveHTTPOverSocket())
 		}()
 	}
 
@@ -1452,10 +1587,11 @@ func startServer(conf rootConfig) error {
 	}
 	go oc.Run()
 
-	logger := sglog.Scoped("metricsRegistration")
 	opts := mountinfo.CollectorOpts{Namespace: "zoekt_indexserver"}
 
-	c := mountinfo.NewCollector(logger, opts, map[string]string{"indexDir": conf.index})
+	// The scope matches the one mountinfo.NewCollector used to log with.
+	logger := logging.Scoped(slog.Default(), "metricsRegistration.mountPointInfo.deviceNameDiscovery")
+	c := mountinfo.NewSlogCollector(logger, opts, map[string]string{"indexDir": conf.index})
 	prometheus.DefaultRegisterer.MustRegister(c)
 
 	s.Run()
@@ -1463,7 +1599,7 @@ func startServer(conf rootConfig) error {
 }
 
 func newServer(conf rootConfig) (*Server, error) {
-	logger := sglog.Scoped("server")
+	logger := logging.Scoped(slog.Default(), "server")
 
 	if conf.cpuFraction <= 0.0 || conf.cpuFraction > 1.0 {
 		return nil, fmt.Errorf("cpu_fraction must be between 0.0 and 1.0")
@@ -1500,35 +1636,31 @@ func newServer(conf rootConfig) (*Server, error) {
 		return nil, fmt.Errorf("failed to setup TMPDIR under %s: %v", conf.index, err)
 	}
 
-	if srcLogLevelIsDebug() {
-		debugLog.SetOutput(os.Stderr)
-	}
-
 	reposWithSeparateIndexingMetrics = getEnvWithDefaultEmptySet("INDEXING_METRICS_REPOS_ALLOWLIST")
 	if len(reposWithSeparateIndexingMetrics) > 0 {
-		debugLog.Printf("capturing separate indexing metrics for: %s", joinStringSet(reposWithSeparateIndexingMetrics, ", "))
+		slog.Debug("capturing separate indexing metrics", "repos", joinStringSet(reposWithSeparateIndexingMetrics, ", "))
 	}
 
 	deltaBuildRepositoriesAllowList := getEnvWithDefaultEmptySet("DELTA_BUILD_REPOS_ALLOWLIST")
 	if len(deltaBuildRepositoriesAllowList) > 0 {
-		debugLog.Printf("using delta shard builds for: %s", joinStringSet(deltaBuildRepositoriesAllowList, ", "))
+		slog.Debug("using delta shard builds", "repos", joinStringSet(deltaBuildRepositoriesAllowList, ", "))
 	}
 
 	deltaShardNumberFallbackThreshold := getEnvWithDefaultUint64("DELTA_SHARD_NUMBER_FALLBACK_THRESHOLD", 150)
 	if deltaShardNumberFallbackThreshold > 0 {
-		debugLog.Printf("setting delta shard fallback threshold to %d shard(s)", deltaShardNumberFallbackThreshold)
+		slog.Debug("setting delta shard fallback threshold", "threshold", deltaShardNumberFallbackThreshold)
 	} else {
-		debugLog.Printf("disabling delta build fallback behavior - delta builds will be performed regardless of the number of preexisting shards")
+		slog.Debug("disabling delta build fallback, delta builds will be performed regardless of the number of preexisting shards")
 	}
 
 	reposShouldSkipSymbolsCalculation := getEnvWithDefaultEmptySet("SKIP_SYMBOLS_REPOS_ALLOWLIST")
 	if len(reposShouldSkipSymbolsCalculation) > 0 {
-		debugLog.Printf("skipping generating symbols metadata for: %s", joinStringSet(reposShouldSkipSymbolsCalculation, ", "))
+		slog.Debug("skipping generating symbols metadata", "repos", joinStringSet(reposShouldSkipSymbolsCalculation, ", "))
 	}
 
 	indexingTimeout := getEnvWithDefaultDuration("INDEXING_TIMEOUT", defaultIndexingTimeout)
 	if indexingTimeout != defaultIndexingTimeout {
-		debugLog.Printf("using configured indexing timeout: %s", indexingTimeout)
+		slog.Debug("using configured indexing timeout", "timeout", indexingTimeout)
 	}
 
 	var sg Sourcegraph
@@ -1545,7 +1677,7 @@ func newServer(conf rootConfig) (*Server, error) {
 			WithBatchSize(batchSize),
 		}
 
-		logger := sglog.Scoped("zoektConfigurationGRPCClient")
+		logger := logging.Scoped(slog.Default(), "zoektConfigurationGRPCClient")
 		client, err := dialGRPCClient(rootURL.Host, logger)
 		if err != nil {
 			return nil, fmt.Errorf("initializing gRPC connection to %q: %w", rootURL.Host, err)
@@ -1556,7 +1688,6 @@ func newServer(conf rootConfig) (*Server, error) {
 	} else {
 		sg = sourcegraphFake{
 			RootDir: rootURL.String(),
-			Log:     log.New(os.Stderr, "sourcegraph: ", log.LstdFlags),
 		}
 	}
 
@@ -1578,7 +1709,7 @@ func newServer(conf rootConfig) (*Server, error) {
 		IndexConcurrency:                  int(conf.indexConcurrency),
 		Interval:                          conf.interval,
 		CPUCount:                          cpuCount,
-		queue:                             *q,
+		queue:                             q,
 		shardMerging:                      !conf.disableShardMerging,
 		deltaBuildRepositoriesAllowList:   deltaBuildRepositoriesAllowList,
 		deltaShardNumberFallbackThreshold: deltaShardNumberFallbackThreshold,
@@ -1596,7 +1727,7 @@ func newServer(conf rootConfig) (*Server, error) {
 	}, err
 }
 
-func newGRPCServer(logger sglog.Logger, s *Server, additionalOpts ...grpc.ServerOption) *grpc.Server {
+func newGRPCServer(logger *slog.Logger, s *Server, additionalOpts ...grpc.ServerOption) *grpc.Server {
 	grpcServer := defaults.NewServer(logger, additionalOpts...)
 	indexserverv1.RegisterSourcegraphIndexserverServiceServer(grpcServer, s)
 	return grpcServer
@@ -1633,7 +1764,7 @@ func internalActorStreamInterceptor() grpc.StreamClientInterceptor {
 // This can be overridden by providing custom Server/Dial options.
 const defaultGRPCMessageReceiveSizeBytes = 90 * 1024 * 1024 // 90 MB
 
-func dialGRPCClient(addr string, logger sglog.Logger, additionalOpts ...grpc.DialOption) (configv1.ZoektConfigurationServiceClient, error) {
+func dialGRPCClient(addr string, logger *slog.Logger, additionalOpts ...grpc.DialOption) (configv1.ZoektConfigurationServiceClient, error) {
 	metrics := clientMetricsOnce()
 
 	// If the service seems to be unavailable, this
@@ -1679,7 +1810,7 @@ func dialGRPCClient(addr string, logger sglog.Logger, additionalOpts ...grpc.Dia
 	// This dialer is used to connect via gRPC to the Sourcegraph instance.
 	// This is done lazily, so we can provide the client to use regardless of
 	// whether we enabled gRPC or not initially.
-	cc, err := grpc.Dial(addr, opts...)
+	cc, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("dialing %q: %w", addr, err)
 	}
@@ -1734,12 +1865,12 @@ func cloneURL(u *url.URL) *url.URL {
 }
 
 func main() {
-	liblog := sglog.Init(sglog.Resource{
+	resource := logging.Resource{
 		Name:       "zoekt-indexserver",
 		Version:    index.Version,
 		InstanceID: index.HostnameBestEffort(),
-	})
-	defer liblog.Sync()
+	}
+	logging.Init(os.Stderr, resource)
 
 	if err := rootCmd().ParseAndRun(context.Background(), os.Args[1:]); err != nil {
 		log.Fatal(err)

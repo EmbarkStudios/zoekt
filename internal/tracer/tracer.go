@@ -1,12 +1,13 @@
 package tracer
 
 import (
-	"log"
+	"log/slog"
 	"os"
 	"strconv"
 
 	"github.com/opentracing/opentracing-go"
-	sglog "github.com/sourcegraph/log"
+
+	"github.com/sourcegraph/zoekt/internal/logging"
 )
 
 type tracerType string
@@ -36,7 +37,7 @@ func inferTracerType() tracerType {
 // Init should only be called from main and only once
 // It will initialize the configured tracer, and register it as the global tracer
 // This MUST be the same tracer as the one used by Sourcegraph
-func Init(resource sglog.Resource) {
+func Init(resource logging.Resource) {
 	var (
 		tt     = inferTracerType()
 		tracer opentracing.Tracer
@@ -46,18 +47,18 @@ func Init(resource sglog.Resource) {
 	case tracerTypeJaeger:
 		tracer, err = configureJaeger(resource)
 		if err != nil {
-			log.Printf("failed to configure Jaeger tracer: %v", err)
+			slog.Warn("failed to configure jaeger tracer", "error", err)
 			return
 		}
-		log.Printf("INFO: using Jaeger tracer")
+		slog.Info("using jaeger tracer")
 
 	case tracerTypeOpenTelemetry:
 		tracer, err = configureOpenTelemetry(resource)
 		if err != nil {
-			log.Printf("failed to configure OpenTelemetry tracer: %v", err)
+			slog.Warn("failed to configure opentelemetry tracer", "error", err)
 			return
 		}
-		log.Printf("INFO: using OpenTelemetry tracer")
+		slog.Info("using opentelemetry tracer")
 	}
 
 	if tracer != nil {

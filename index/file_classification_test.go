@@ -52,23 +52,46 @@ func TestDisableFileClassification(t *testing.T) {
 }
 
 func TestSortDocumentsClassified(t *testing.T) {
-	docs := func() []*Document {
-		return []*Document{{Name: "vendor/a.go"}, {Name: "b.go"}}
+	sorted := func(classify bool, names ...string) []*Document {
+		docs := make([]*Document, 0, len(names))
+		for _, n := range names {
+			d := &Document{Name: n}
+			if classify {
+				DetermineFileCategory(d)
+			} else {
+				setUnclassifiedCategory(d)
+			}
+			docs = append(docs, d)
+		}
+		sortDocuments(docs)
+		return docs
 	}
-	got := docs()
-	sortDocumentsClassified(got, true)
-	if got[0].Name != "b.go" {
+	if got := sorted(true, "vendor/a.go", "b.go"); got[0].Name != "b.go" {
 		t.Fatalf("classified order %s, %s", got[0].Name, got[1].Name)
 	}
-	got = docs()
-	sortDocumentsClassified(got, false)
-	if got[0].Name != "b.go" {
+	if got := sorted(false, "vendor/a.go", "b.go"); got[0].Name != "b.go" {
 		// Without classification the shorter name still sorts first.
 		t.Fatalf("unclassified order %s, %s", got[0].Name, got[1].Name)
 	}
-	got = []*Document{{Name: "vendor/a"}, {Name: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.go"}}
-	sortDocumentsClassified(got, false)
-	if got[0].Name != "vendor/a" {
+	if got := sorted(false, "vendor/a", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.go"); got[0].Name != "vendor/a" {
 		t.Fatalf("unclassified order must ignore vendoring: %s, %s", got[0].Name, got[1].Name)
+	}
+}
+
+func TestBuilderDisableFileClassification(t *testing.T) {
+	b, err := NewBuilder(Options{
+		IndexDir:                  t.TempDir(),
+		RepositoryDescription:     zoekt.Repository{Name: "repo"},
+		DisableFileClassification: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Add(Document{Name: "vendor/foo_test.go", Content: []byte("package foo")}); err != nil {
+		t.Fatal(err)
+	}
+	d := b.todo[0]
+	if d.Category != FileCategoryDefault || d.rankFlags != 0 || d.Language != "" {
+		t.Fatalf("got category %v, flags %v, language %q", d.Category, d.rankFlags, d.Language)
 	}
 }

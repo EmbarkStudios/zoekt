@@ -19,9 +19,13 @@ import (
 	"testing"
 
 	git "github.com/go-git/go-git/v5"
+
+	"github.com/sourcegraph/zoekt/internal/testutil"
 )
 
 func TestSetRemote(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 
 	script := `mkdir orig
@@ -33,6 +37,7 @@ git clone orig/.git clone.git
 
 	cmd := exec.Command("/bin/sh", "-euxc", script)
 	cmd.Dir = dir
+	cmd.Env = testutil.GitEnv()
 
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("execution error: %v, output %s", err, out)

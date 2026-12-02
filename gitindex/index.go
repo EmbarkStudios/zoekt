@@ -22,10 +22,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"math"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -143,6 +144,18 @@ func setTemplates(repo *zoekt.Repository, u *url.URL, typ string) error {
 		repo.CommitURLTemplate = urlJoinPath("commits", varVersion)
 		repo.FileURLTemplate = urlJoinPath(varPath) + "?at={{.Version}}"
 		repo.LineFragmentTemplate = "#{{.LineNumber}}"
+	case "bitbucket-cloud":
+		// https://bitbucket.org/<workspace>/<repo_slug>/commits/<version>
+		// https://bitbucket.org/<workspace>/<repo_slug>/src/<version>/<path>
+		repo.CommitURLTemplate = urlJoinPath("commits", varVersion)
+		repo.FileURLTemplate = urlJoinPath("src", varVersion, varPath)
+		repo.LineFragmentTemplate = "#{{.LineNumber}}"
+	case "azuredevops":
+		// https://dev.azure.com/<organization>/<project>/_git/<repo>/commit/<version>
+		// https://dev.azure.com/<organization>/<project>/_git/<repo>?path=/<path>&version=GC<version>
+		repo.CommitURLTemplate = urlJoinPath("commit", varVersion)
+		repo.FileURLTemplate = urlJoinPath() + "?path=/{{.Path}}&version=GC{{.Version}}&_a=contents"
+		repo.LineFragmentTemplate = "&line={{.LineNumber}}&lineEnd={{.LineNumber}}&lineStartColumn=1&lineEndColumn=200"
 	case "gitlab":
 		// https://gitlab.com/gitlab-org/omnibus-gitlab/-/commit/b152c864303dae0e55377a1e2c53c9592380ffed
 		// https://gitlab.com/gitlab-org/omnibus-gitlab/-/blob/aad04155b3f6fc50ede88aedaee7fc624d481149/files/gitlab-config-template/gitlab.rb.template
@@ -164,22 +177,76 @@ func setTemplates(repo *zoekt.Repository, u *url.URL, typ string) error {
 	return nil
 }
 
-// getCommit returns a tree object for the given reference.
+// getCommit returns the commit for a branch name or revision. With a branch
+// prefix, the branch in that namespace wins. The git binary resolves the name,
+// unless ZOEKT_DISABLE_CATFILE_BATCH=true selects the go-git fallback.
 func getCommit(repo *git.Repository, prefix, ref string) (*object.Commit, error) {
+	var id plumbing.Hash
+	var err error
+	if gitDir, ok := repoGitDir(repo); ok && !gitBinaryDisabled() {
+		id, err = resolveCommit(gitDir, prefix, ref)
+	} else {
+		id, err = resolveCommitGoGit(repo, prefix, ref)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return repo.CommitObject(id)
+}
+
+// resolveCommitGoGit is resolveCommit for the go-git fallback.
+func resolveCommitGoGit(repo *git.Repository, prefix, ref string) (plumbing.Hash, error) {
+	// go-git tries a name made of hex digits as an abbreviated object ID before
+	// it tries the name as a ref, while git prefers the ref. So look up a branch
+	// with such a name, like a ticket number, before go-git can resolve it to an
+	// unrelated commit. A full object ID is still resolved as an object ID.
+	if prefix != "" && len(ref) < len(plumbing.ZeroHash.String()) && isHex(ref) {
+		if r, err := repo.Reference(plumbing.ReferenceName(filepath.Join(prefix, ref)), true); err == nil {
+			if _, err := repo.CommitObject(r.Hash()); err == nil {
+				return r.Hash(), nil
+			}
+		}
+	}
+
 	sha1, err := repo.ResolveRevision(plumbing.Revision(ref))
 	// ref might be a branch name (e.g. "master") add branch prefix and try again.
 	if err != nil {
-		sha1, err = repo.ResolveRevision(plumbing.Revision(filepath.Join(prefix, ref)))
+		sha1, err = repo.ResolveRevision(plumbing.Revision(path.Join(prefix, ref)))
 	}
 	if err != nil {
-		return nil, err
+		return plumbing.ZeroHash, err
+	}
+	return *sha1, nil
+}
+
+// isHex reports whether s is a non-empty string of hex digits.
+func isHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func plainOpenRepo(repoDir string) (*git.Repository, error) {
+	// Try repoDir as the repository root first so bare repositories open
+	// correctly. If repoDir itself is not a repository, fall back to searching
+	// for a .git entry to preserve compatibility with worktree paths.
+	repo, err := git.PlainOpenWithOptions(repoDir, &git.PlainOpenOptions{
+		EnableDotGitCommonDir: true,
+	})
+	if err == nil || !errors.Is(err, git.ErrRepositoryNotExists) {
+		return repo, err
 	}
 
-	commitObj, err := repo.CommitObject(*sha1)
-	if err != nil {
-		return nil, err
-	}
-	return commitObj, nil
+	return git.PlainOpenWithOptions(repoDir, &git.PlainOpenOptions{
+		DetectDotGit:          true,
+		EnableDotGitCommonDir: true,
+	})
 }
 
 func configLookupRemoteURL(cfg *config.Config, key string) string {
@@ -193,7 +260,7 @@ func configLookupRemoteURL(cfg *config.Config, key string) string {
 var sshRelativeURLRegexp = regexp.MustCompile(`^([^@]+)@([^:]+):(.*)$`)
 
 func setTemplatesFromConfig(desc *zoekt.Repository, repoDir string) error {
-	repo, err := git.PlainOpen(repoDir)
+	repo, err := plainOpenRepo(repoDir)
 	if err != nil {
 		return err
 	}
@@ -203,6 +270,54 @@ func setTemplatesFromConfig(desc *zoekt.Repository, repoDir string) error {
 		return err
 	}
 
+	return setTemplatesFromRepoConfig(desc, cfg)
+}
+
+func setTemplatesFromRepo(desc *zoekt.Repository, repo *git.Repository, repoDir string) error {
+	// The caller-supplied name is a fallback for repos without zoekt.name. It
+	// still identifies the repository and shard names better than an inferred
+	// origin URL, but an explicit repo config should win.
+	name := desc.Name
+
+	cfg, err := repo.Config()
+	if err == nil {
+		return setTemplatesFromRepoConfigPreservingName(desc, cfg, name)
+	}
+
+	// Some repositories, notably worktrees with .git files, need the plainOpenRepo
+	// fallback to resolve their common dir before go-git can read config.
+	repo, err = plainOpenRepo(repoDir)
+	if err == nil {
+		cfg, err = repo.Config()
+	}
+	if err != nil {
+		// go-git cannot parse every config git accepts, so index without it.
+		slog.Warn("reading git config failed", "path", repoDir, "error", err)
+		return nil
+	}
+
+	return setTemplatesFromRepoConfigPreservingName(desc, cfg, name)
+}
+
+func setTemplatesFromRepoConfigPreservingName(desc *zoekt.Repository, cfg *config.Config, name string) error {
+	if name != "" && cfg.Raw.Section("zoekt").Options.Get("name") == "" {
+		defer func() {
+			// A caller-supplied name identifies the repository and its shards, so it
+			// takes precedence over names derived from the origin URL. Other repository
+			// fields are intentionally refreshed from config.
+			desc.Name = name
+		}()
+	}
+	if err := setTemplatesFromRepoConfig(desc, cfg); err != nil {
+		return err
+	}
+	return nil
+}
+
+// setNameAndURLFromRepoConfig sets desc's name and URL templates from the
+// zoekt.name, zoekt.web-url and zoekt.web-url-type git config, falling back to
+// the origin remote.
+func setNameAndURLFromRepoConfig(desc *zoekt.Repository, cfg *config.Config) error {
 	sec := cfg.Raw.Section("zoekt")
 
 	webURLStr := sec.Options.Get("web-url")
@@ -245,10 +360,38 @@ func setTemplatesFromConfig(desc *zoekt.Repository, repoDir string) error {
 		}
 	}
 
-	id, _ := strconv.ParseUint(sec.Options.Get("repoid"), 10, 32)
-	desc.ID = uint32(id)
+	return nil
+}
 
-	desc.TenantID, _ = strconv.Atoi(sec.Options.Get("tenantID"))
+// setTemplatesFromRepoConfig applies the zoekt section of a repository's git
+// config to desc. It returns an error only for config that a shard must not be
+// written with, such as an invalid zoekt.repoid. The name and URL templates
+// only affect how results are displayed and linked, so problems with them are
+// logged and the rest of the config is still applied.
+func setTemplatesFromRepoConfig(desc *zoekt.Repository, cfg *config.Config) error {
+	sec := cfg.Raw.Section("zoekt")
+
+	if v := sec.Options.Get("repoid"); v != "" {
+		id, err := zoekt.ParseRepoID(v)
+		if err != nil {
+			return fmt.Errorf("zoekt.repoid: %w", err)
+		}
+		desc.ID = id
+	}
+
+	// Tenant 0 means no tenant, and with strict tenant enforcement no tenant
+	// can search such a shard. So a malformed ID fails instead of becoming 0.
+	if v := sec.Options.Get("tenantID"); v != "" {
+		id, err := strconv.Atoi(v)
+		if err != nil || id < 0 {
+			return fmt.Errorf("zoekt.tenantID: invalid tenant ID %q", v)
+		}
+		desc.TenantID = id
+	}
+
+	if err := setNameAndURLFromRepoConfig(desc, cfg); err != nil {
+		slog.Warn("setting repository name and URL templates from git config failed", "repo", desc.Name, "error", err)
+	}
 
 	if desc.RawConfig == nil {
 		desc.RawConfig = map[string]string{}
@@ -322,7 +465,7 @@ func normalizeSubmoduleRemoteURL(cfg *config.Config) (string, error) {
 
 // SetTemplatesFromOrigin fills in templates based on the origin URL.
 func SetTemplatesFromOrigin(desc *zoekt.Repository, u *url.URL) error {
-	desc.Name = filepath.Join(u.Host, strings.TrimSuffix(u.Path, ".git"))
+	desc.Name = path.Join(u.Host, strings.TrimSuffix(u.Path, ".git"))
 
 	if strings.HasSuffix(u.Host, ".googlesource.com") {
 		return setTemplates(desc, u, "gitiles")
@@ -345,6 +488,9 @@ type Options struct {
 	// If set, skip indexing if the existing index shard is newer
 	// than the refs in the repository.
 	Incremental bool
+
+	// DryRun reports whether indexing is needed without writing an index.
+	DryRun bool
 
 	// Don't error out if some branch is missing
 	AllowMissingBranch bool
@@ -402,7 +548,7 @@ func expandBranches(repo *git.Repository, bs []string, prefix string) ([]string,
 				}
 
 				name := ref.Name().Short()
-				if matched, err := filepath.Match(b, name); err != nil {
+				if matched, err := path.Match(b, name); err != nil {
 					return nil, err
 				} else if !matched {
 					continue
@@ -420,15 +566,17 @@ func expandBranches(repo *git.Repository, bs []string, prefix string) ([]string,
 }
 
 // IndexGitRepo indexes the git repository as specified by the options.
-// The returned bool indicates whether the index was updated as a result. This
-// can be informative if doing incremental indexing.
+// The returned bool indicates whether the index was updated, or would be
+// updated when DryRun is set. This can be informative if doing incremental
+// indexing.
 func IndexGitRepo(opts Options) (bool, error) {
 	return indexGitRepo(opts, gitIndexConfig{})
 }
 
 // indexGitRepo indexes the git repository as specified by the options and the provided gitIndexConfig.
-// The returned bool indicates whether the index was updated as a result. This
-// can be informative if doing incremental indexing.
+// The returned bool indicates whether the index was updated, or would be
+// updated when DryRun is set. This can be informative if doing incremental
+// indexing.
 func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	prepareDeltaBuild := prepareDeltaBuild
 	if config.prepareDeltaBuild != nil {
@@ -451,9 +599,9 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	var repo *git.Repository
 	legacyRepoOpen := cmp.Or(os.Getenv("ZOEKT_DISABLE_GOGIT_OPTIMIZATION"), "false")
 	if b, err := strconv.ParseBool(legacyRepoOpen); b || err != nil {
-		repo, err = git.PlainOpen(opts.RepoDir)
+		repo, err = plainOpenRepo(opts.RepoDir)
 		if err != nil {
-			return false, fmt.Errorf("git.PlainOpen: %w", err)
+			return false, fmt.Errorf("plainOpenRepo: %w", err)
 		}
 	} else {
 		var repoCloser io.Closer
@@ -464,8 +612,8 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 		defer repoCloser.Close()
 	}
 
-	if err := setTemplatesFromConfig(&opts.BuildOptions.RepositoryDescription, opts.RepoDir); err != nil {
-		log.Printf("setTemplatesFromConfig(%s): %s", opts.RepoDir, err)
+	if err := setTemplatesFromRepo(&opts.BuildOptions.RepositoryDescription, repo, opts.RepoDir); err != nil {
+		return false, fmt.Errorf("setTemplatesFromRepo(%s): %w", opts.RepoDir, err)
 	}
 
 	branches, err := expandBranches(repo, opts.Branches, opts.BranchPrefix)
@@ -475,7 +623,7 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	for _, b := range branches {
 		commit, err := getCommit(repo, opts.BranchPrefix, b)
 		if err != nil {
-			if opts.AllowMissingBranch && err.Error() == "reference not found" {
+			if opts.AllowMissingBranch && errors.Is(err, plumbing.ErrReferenceNotFound) {
 				continue
 			}
 
@@ -495,6 +643,9 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	if opts.Incremental && opts.BuildOptions.IncrementalSkipIndexing() {
 		return false, nil
 	}
+	if opts.DryRun {
+		return true, nil
+	}
 
 	// branch => (path, sha1) => repo.
 	var repos map[fileKey]BlobLocation
@@ -511,7 +662,7 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	if opts.BuildOptions.IsDelta {
 		repos, branchVersions, changedOrRemovedFiles, err = prepareDeltaBuild(opts, repo)
 		if err != nil {
-			log.Printf("delta build: falling back to normal build since delta build failed, repository=%q, err=%s", opts.BuildOptions.RepositoryDescription.Name, err)
+			slog.Warn("delta build failed, falling back to normal build", "repo", opts.BuildOptions.RepositoryDescription.Name, "error", err)
 			opts.BuildOptions.IsDelta = false
 		}
 	}
@@ -535,7 +686,7 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 			tpl = zoekt.Repository{URL: info.URL.String()}
 			if info.URL.String() != "" {
 				if err := SetTemplatesFromOrigin(&tpl, info.URL); err != nil {
-					log.Printf("setTemplatesFromOrigin(%s, %s): %s", path, info.URL, err)
+					slog.Warn("setTemplatesFromOrigin failed", "path", path, "url", info.URL.String(), "error", err)
 				}
 			}
 			if tpl.Name == "" {
@@ -563,9 +714,9 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	// Preparing the build can consume substantial memory, so check usage before starting to index.
 	builder.CheckMemoryUsage()
 
-	// we don't need to check error, since we either already have an error, or
-	// we returning the first call to builder.Finish.
-	defer builder.Finish() // nolint:errcheck
+	// Only Finish after all input has been read. On an input error, discard
+	// staged shards instead of publishing an incomplete repository.
+	defer builder.Abort()
 
 	for _, f := range changedOrRemovedFiles {
 		builder.MarkFileAsChangedOrRemoved(f)
@@ -585,26 +736,144 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 	sort.Strings(names)
 	names = uniq(names)
 
-	log.Printf("attempting to index %d total files", totalFiles)
-	for idx, name := range names {
-		keys := fileKeys[name]
+	// Separate main-repo keys from submodule keys, collecting blob SHAs
+	// for the main repo so we can stream them via git cat-file --batch.
+	// ZOEKT_DISABLE_CATFILE_BATCH=true falls back to the go-git path for
+	// all files, useful as a kill switch if the cat-file path causes issues.
+	//
+	// Cat-file was briefly disabled by default after git grew past 9GB of
+	// memory in production. The cause was promisor lazy fetching of blobs
+	// that the size filter would skip, which GIT_NO_LAZY_FETCH=1 avoids (see
+	// doc/indexing.md).
+	useCatfileBatch := true
+	if gitBinaryDisabled() {
+		useCatfileBatch = false
+		slog.Info("cat-file batch disabled via ZOEKT_DISABLE_CATFILE_BATCH=true")
+	}
+	filterSpec := catfileFilterSpec(opts)
+	if useCatfileBatch && filterSpec != "" {
+		if err := checkCatfileFilterSupport(opts.RepoDir, filterSpec); err != nil {
+			useCatfileBatch = false
+			slog.Warn("git cat-file does not support --filter, using go-git", "error", err)
+		}
+	}
 
-		for _, key := range keys {
-			doc, err := createDocument(key, repos, opts.BuildOptions)
-			if err != nil {
-				return false, err
-			}
+	mainRepoKeys := make([]fileKey, 0, totalFiles)
+	mainRepoIDs := make([]plumbing.Hash, 0, totalFiles)
+	var submoduleKeys []fileKey
 
-			if err := builder.Add(doc); err != nil {
-				return false, fmt.Errorf("error adding document with name %s: %w", key.FullPath(), err)
-			}
-
-			if idx%10_000 == 0 {
-				builder.CheckMemoryUsage()
+	for _, name := range names {
+		for _, key := range fileKeys[name] {
+			if useCatfileBatch && key.SubRepoPath == "" {
+				mainRepoKeys = append(mainRepoKeys, key)
+				mainRepoIDs = append(mainRepoIDs, key.ID)
+			} else {
+				submoduleKeys = append(submoduleKeys, key)
 			}
 		}
 	}
+
+	slog.Info("attempting to index files", "count", totalFiles, "catfile_count", len(mainRepoIDs), "gogit_count", len(submoduleKeys))
+
+	// Stream main-repo blobs via pipelined cat-file --batch --buffer.
+	// Large blobs are skipped without reading content into memory.
+	if len(mainRepoIDs) > 0 {
+		crOpts := catfileReaderOptions{
+			filterSpec: filterSpec,
+		}
+		cr, err := newCatfileReader(opts.RepoDir, mainRepoIDs, crOpts)
+		if err != nil {
+			return false, fmt.Errorf("newCatfileReader: %w", err)
+		}
+
+		if err := indexCatfileBlobs(cr, mainRepoKeys, repos, opts, builder); err != nil {
+			return false, err
+		}
+	}
+
+	// Index submodule blobs via go-git.
+	for idx, key := range submoduleKeys {
+		doc, err := createDocument(key, repos, opts.BuildOptions)
+		if err != nil {
+			return false, err
+		}
+
+		if err := builder.Add(doc); err != nil {
+			return false, fmt.Errorf("error adding document with name %s: %w", key.FullPath(), err)
+		}
+
+		if idx%10_000 == 0 {
+			builder.CheckMemoryUsage()
+		}
+	}
+
 	return true, builder.Finish()
+}
+
+// indexCatfileBlobs streams main-repo blobs from the catfileReader into the
+// builder. Large blobs are skipped without reading content into memory.
+// keys must correspond 1:1 (in order) with the ids passed to newCatfileReader.
+// The reader is always closed when this function returns.
+func indexCatfileBlobs(cr *catfileReader, keys []fileKey, repos map[fileKey]BlobLocation, opts Options, builder *index.Builder) error {
+	defer cr.Close()
+
+	slab := newContentSlab(16 << 20) // 16 MB per slab
+	missingFiles := 0
+
+	for idx, key := range keys {
+		size, missing, excluded, err := cr.Next()
+		if err != nil {
+			return fmt.Errorf("cat-file next for %s: %w", key.FullPath(), err)
+		}
+
+		branches := repos[key].Branches
+		var doc index.Document
+
+		if missing {
+			// Size-filtered partial clones intentionally omit large blobs. Match
+			// createDocument's assumption that missing blobs were filtered out,
+			// so switching readers preserves the user-visible skip reason. This
+			// is not a size check: other causes of missing objects get the same
+			// explanation. Keep a missing-object count for diagnostics below.
+			missingFiles++
+			doc = skippedDoc(key, branches, index.SkipReasonTooLarge)
+		} else if excluded {
+			doc = skippedDoc(key, branches, index.SkipReasonTooLarge)
+		} else {
+			keyFullPath := key.FullPath()
+			if opts.BuildOptions.SkipTooLarge(keyFullPath, int64(size)) {
+				// Skip without reading content into memory.
+				doc = skippedDoc(key, branches, index.SkipReasonTooLarge)
+			} else {
+				content := slab.alloc(size)
+				if _, err := io.ReadFull(cr, content); err != nil {
+					return fmt.Errorf("read blob %s: %w", keyFullPath, err)
+				}
+				doc = index.Document{
+					SubRepositoryPath: key.SubRepoPath,
+					Name:              keyFullPath,
+					Content:           content,
+					Branches:          branches,
+				}
+			}
+		}
+
+		if err := builder.Add(doc); err != nil {
+			return fmt.Errorf("error adding document with name %s: %w", key.FullPath(), err)
+		}
+
+		if idx%10_000 == 0 {
+			builder.CheckMemoryUsage()
+		}
+	}
+
+	// Partial clones may intentionally omit many blobs. Summarize once instead
+	// of emitting a warning for every skipped file.
+	if missingFiles > 0 {
+		slog.Info("skipped files with missing git objects", "count", missingFiles, "path", opts.RepoDir)
+	}
+
+	return nil
 }
 
 // openRepo opens a git repository in a way that's optimized for indexing.
@@ -612,7 +881,6 @@ func indexGitRepo(opts Options, config gitIndexConfig) (bool, error) {
 // It copies the relevant logic from git.PlainOpen, and tweaks certain filesystem options.
 func openRepo(repoDir string) (*git.Repository, io.Closer, error) {
 	fs := osfs.New(repoDir)
-	wt := fs
 
 	// Check if the root directory exists.
 	if _, err := fs.Stat(""); err != nil {
@@ -622,6 +890,27 @@ func openRepo(repoDir string) (*git.Repository, io.Closer, error) {
 		return nil, nil, err
 	}
 
+	fi, err := fs.Stat(git.GitDirName)
+	if err == nil && !fi.IsDir() {
+		return openCompatibleRepo(repoDir)
+	}
+
+	return openOptimizedRepo(repoDir)
+}
+
+func openCompatibleRepo(repoDir string) (*git.Repository, io.Closer, error) {
+	repo, err := plainOpenRepo(repoDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return repo, noopCloser{}, nil
+}
+
+func openOptimizedRepo(repoDir string) (*git.Repository, io.Closer, error) {
+	fs := osfs.New(repoDir)
+	wt := fs
+
 	// If there's a .git directory, use that as the new root.
 	if fi, err := fs.Stat(git.GitDirName); err == nil && fi.IsDir() {
 		if fs, err = fs.Chroot(git.GitDirName); err != nil {
@@ -629,19 +918,39 @@ func openRepo(repoDir string) (*git.Repository, io.Closer, error) {
 		}
 	}
 
-	s := filesystem.NewStorageWithOptions(fs, cache.NewObjectLRUDefault(), filesystem.Options{
+	objCache := cache.NewObjectLRUDefault()
+	s := newAlternatesStorage(filesystem.NewStorageWithOptions(fs, objCache, filesystem.Options{
 		// Cache the packfile handles, preventing the packfile from being opened then closed on every object access
 		KeepDescriptors: true,
-	})
+	}), fs, objCache)
 
 	// Because we're keeping descriptors open, we need to close the storage object when we're done.
 	repo, err := git.Open(s, wt)
 	return repo, s, err
 }
 
+type noopCloser struct{}
+
+func (noopCloser) Close() error { return nil }
+
+func catfileFilterSpec(opts Options) string {
+	// Can't filter by size if we have large file exceptions
+	if len(opts.BuildOptions.LargeFiles) > 0 {
+		return ""
+	}
+
+	if opts.BuildOptions.SizeMax <= 0 {
+		return ""
+	}
+
+	// Git's blob:limit filter excludes blobs whose size is >= the given limit,
+	// while zoekt indexes files up to and including SizeMax bytes.
+	return fmt.Sprintf("blob:limit=%d", int64(opts.BuildOptions.SizeMax)+1)
+}
+
 func newIgnoreMatcher(tree *object.Tree) (*ignore.Matcher, error) {
 	ignoreFile, err := tree.File(ignore.IgnoreFile)
-	if err == object.ErrFileNotFound {
+	if errors.Is(err, object.ErrFileNotFound) {
 		return &ignore.Matcher{}, nil
 	}
 	if err != nil {
@@ -691,6 +1000,16 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 		return nil, nil, nil, fmt.Errorf("no existing shards found for repository")
 	}
 
+	// Delta shards stack on top of the repository's simple shards. Builder.Finish
+	// rejects a repository merged into a compound shard, which would fail every
+	// retry, so fall back to a normal build that moves it into a simple shard.
+	oldShards := options.BuildOptions.FindAllShards()
+	for _, shard := range oldShards {
+		if strings.HasPrefix(filepath.Base(shard), "compound-") {
+			return nil, nil, nil, fmt.Errorf("delta builds don't support repositories contained in compound shards (shard %q)", shard)
+		}
+	}
+
 	if options.DeltaShardNumberFallbackThreshold > 0 {
 		// HACK: For our interim compaction strategy, we force a full normal index once
 		// the number of shards on disk for this repository exceeds the provided threshold.
@@ -700,7 +1019,6 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 		// build would be disproportionately affected by this), but it'll allow us to continue experimenting on real workloads
 		// while we create a better compaction strategy).
 
-		oldShards := options.BuildOptions.FindAllShards()
 		if uint64(len(oldShards)) > options.DeltaShardNumberFallbackThreshold {
 			return nil, nil, nil, fmt.Errorf("number of existing shards (%d) > requested shard threshold (%d)", len(oldShards), options.DeltaShardNumberFallbackThreshold)
 		}
@@ -744,6 +1062,10 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 	// branch name -> git worktree at most current commit
 	branchToCurrentTree := make(map[string]*object.Tree, len(branches))
 
+	// branch name -> ignore file of the current tree. Delta builds fall back
+	// when an ignore file changes, so this also matches the last indexed tree.
+	branchToIgnore := make(map[string]*ignore.Matcher, len(branches))
+
 	for _, b := range branches {
 		commit, err := getCommit(repository, options.BranchPrefix, b)
 		if err != nil {
@@ -755,7 +1077,13 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 			return nil, nil, nil, fmt.Errorf("getting current git tree for branch %q: %w", b, err)
 		}
 
+		ig, err := newIgnoreMatcher(tree)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("reading ignore file for branch %q: %w", b, err)
+		}
+
 		branchToCurrentTree[b] = tree
+		branchToIgnore[b] = ig
 	}
 
 	rawURL := options.BuildOptions.RepositoryDescription.URL
@@ -800,16 +1128,19 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 					return nil, nil, nil, fmt.Errorf("%q file is not yet supported in delta builds", ignore.IgnoreFile)
 				}
 
-				// either file is added or renamed, so we need to add the new version to the build
-				file := fileKey{Path: newFileRelativeRootPath, ID: newFile.Hash}
-				if existing, ok := repos[file]; ok {
-					existing.Branches = append(existing.Branches, branch.Name)
-					repos[file] = existing
-				} else {
-					repos[file] = BlobLocation{
-						GitRepo:  repository,
-						URL:      u,
-						Branches: []string{branch.Name},
+				// either file is added or renamed, so we need to add the new version to the build,
+				// unless a normal build would skip it because of the ignore file.
+				if !branchToIgnore[branch.Name].Match(newFileRelativeRootPath) {
+					file := fileKey{Path: newFileRelativeRootPath, ID: newFile.Hash}
+					if existing, ok := repos[file]; ok {
+						existing.Branches = append(existing.Branches, branch.Name)
+						repos[file] = existing
+					} else {
+						repos[file] = BlobLocation{
+							GitRepo:  repository,
+							URL:      u,
+							Branches: []string{branch.Name},
+						}
 					}
 				}
 			}
@@ -830,6 +1161,10 @@ func prepareDeltaBuild(options Options, repository *git.Repository) (repos map[f
 			// The file is either modified or deleted. So, we need to add ALL versions
 			// of the old file (across all branches) to the build.
 			for b, currentTree := range branchToCurrentTree {
+				if branchToIgnore[b].Match(oldFileRelativeRootPath) {
+					continue
+				}
+
 				f, err := currentTree.File(oldFileRelativeRootPath)
 				if err != nil {
 					// the file doesn't exist in this branch
@@ -877,16 +1212,30 @@ func prepareNormalBuild(options Options, repository *git.Repository) (repos map[
 	if options.Submodules && options.RepoCacheDir != "" {
 		repoCache = NewRepoCache(options.RepoCacheDir)
 	}
-	return prepareNormalBuildRecurse(options, repository, repoCache, false)
+	return prepareNormalBuildRecurse(options, repository, repoCache, nil)
 }
 
-func prepareNormalBuildRecurse(options Options, repository *git.Repository, repoCache *RepoCache, isSubrepo bool) (repos map[fileKey]BlobLocation, branchVersions map[string]map[string]plumbing.Hash, err error) {
+// prepareNormalBuildRecurse collects the files of repository. For a submodule,
+// pinned maps each branch of the superproject to the submodule commit that
+// branch records; it is nil for the superproject.
+func prepareNormalBuildRecurse(options Options, repository *git.Repository, repoCache *RepoCache, pinned map[string]plumbing.Hash) (repos map[fileKey]BlobLocation, branchVersions map[string]map[string]plumbing.Hash, err error) {
 	// Branch => Repo => SHA1
 	branchVersions = map[string]map[string]plumbing.Hash{}
 
-	branches, err := expandBranches(repository, options.Branches, options.BranchPrefix)
-	if err != nil {
-		return nil, nil, fmt.Errorf("expandBranches: %w", err)
+	isSubrepo := pinned != nil
+	var branches []string
+	if isSubrepo {
+		// Index the commits the superproject records, like the repo cache
+		// path does, rather than the submodule's own branches.
+		for b := range pinned {
+			branches = append(branches, b)
+		}
+		sort.Strings(branches)
+	} else {
+		branches, err = expandBranches(repository, options.Branches, options.BranchPrefix)
+		if err != nil {
+			return nil, nil, fmt.Errorf("expandBranches: %w", err)
+		}
 	}
 
 	repoURL := options.BuildOptions.RepositoryDescription.URL
@@ -906,9 +1255,20 @@ func prepareNormalBuildRecurse(options Options, repository *git.Repository, repo
 
 	rw := NewRepoWalker(repository, repoURL, repoCache)
 	for _, b := range branches {
-		commit, err := getCommit(repository, options.BranchPrefix, b)
+		var commit *object.Commit
+		if isSubrepo {
+			commit, err = repository.CommitObject(pinned[b])
+			if err != nil {
+				// Skip just this branch, like the repo cache path does,
+				// rather than dropping the submodule for every branch.
+				slog.Warn("skipping submodule branch", "branch", b, "commit", pinned[b], "error", err)
+				continue
+			}
+		} else {
+			commit, err = getCommit(repository, options.BranchPrefix, b)
+		}
 		if err != nil {
-			if options.AllowMissingBranch && err.Error() == "reference not found" {
+			if options.AllowMissingBranch && errors.Is(err, plumbing.ErrReferenceNotFound) {
 				continue
 			}
 
@@ -920,12 +1280,7 @@ func prepareNormalBuildRecurse(options Options, repository *git.Repository, repo
 			return nil, nil, fmt.Errorf("commit.Tree: %w", err)
 		}
 
-		ig, err := newIgnoreMatcher(tree)
-		if err != nil {
-			return nil, nil, fmt.Errorf("newIgnoreMatcher: %w", err)
-		}
-
-		subVersions, err := rw.CollectFiles(tree, b, ig)
+		subVersions, err := rw.CollectFiles(tree, b)
 		if err != nil {
 			return nil, nil, fmt.Errorf("CollectFiles: %w", err)
 		}
@@ -948,28 +1303,38 @@ func prepareNormalBuildRecurse(options Options, repository *git.Repository, repo
 		for _, submodule := range submodules {
 			subRepository, err := submodule.Repository()
 			if err != nil {
-				log.Printf("failed to open submodule repository: %s, %s", submodule.Config().Name, err)
+				slog.Warn("failed to open submodule repository", "submodule", submodule.Config().Name, "error", err)
 				continue
 			}
 
-			sw, subVersions, err := prepareNormalBuildRecurse(options, subRepository, repoCache, true)
+			// CollectFiles recorded the submodule commit of each branch.
+			// Read only the branches, since branchVersions also gets
+			// <subpath>/<branch> keys from earlier submodules below.
+			subPinned := map[string]plumbing.Hash{}
+			for _, b := range branches {
+				if id, ok := branchVersions[b][submodule.Config().Path]; ok {
+					subPinned[b] = id
+				}
+			}
+
+			sw, subVersions, err := prepareNormalBuildRecurse(options, subRepository, repoCache, subPinned)
 			if err != nil {
-				log.Printf("failed to index submodule repository: %s, %s", submodule.Config().Name, err)
+				slog.Warn("failed to index submodule repository", "submodule", submodule.Config().Name, "error", err)
 				continue
 			}
 
-			log.Printf("adding subrepository files from: %s", submodule.Config().Name)
+			slog.Info("adding subrepository files", "submodule", submodule.Config().Name)
 
 			for k, repo := range sw {
 				rw.Files[fileKey{
-					SubRepoPath: filepath.Join(submodule.Config().Path, k.SubRepoPath),
+					SubRepoPath: path.Join(submodule.Config().Path, k.SubRepoPath),
 					Path:        k.Path,
 					ID:          k.ID,
 				}] = repo
 			}
 
 			for k, v := range subVersions {
-				branchVersions[filepath.Join(submodule.Config().Path, k)] = v
+				branchVersions[path.Join(submodule.Config().Path, k)] = v
 			}
 		}
 	}
@@ -987,7 +1352,7 @@ func createDocument(key fileKey,
 
 	// We filter out large documents when fetching the repo. So if an object is too large, it will not be found.
 	if errors.Is(err, plumbing.ErrObjectNotFound) {
-		return skippedLargeDoc(key, branches), nil
+		return skippedDoc(key, branches, index.SkipReasonTooLarge), nil
 	}
 
 	if err != nil {
@@ -995,8 +1360,8 @@ func createDocument(key fileKey,
 	}
 
 	keyFullPath := key.FullPath()
-	if blob.Size > int64(opts.SizeMax) && !opts.IgnoreSizeMax(keyFullPath) {
-		return skippedLargeDoc(key, branches), nil
+	if opts.SkipTooLarge(keyFullPath, blob.Size) {
+		return skippedDoc(key, branches, index.SkipReasonTooLarge), nil
 	}
 
 	contents, err := blobContents(blob)
@@ -1012,9 +1377,10 @@ func createDocument(key fileKey,
 	}, nil
 }
 
-func skippedLargeDoc(key fileKey, branches []string) index.Document {
+// skippedDoc creates a Document placeholder for a blob that was not indexed.
+func skippedDoc(key fileKey, branches []string, reason index.SkipReason) index.Document {
 	return index.Document{
-		SkipReason:        index.SkipReasonTooLarge,
+		SkipReason:        reason,
 		Name:              key.FullPath(),
 		Branches:          branches,
 		SubRepositoryPath: key.SubRepoPath,

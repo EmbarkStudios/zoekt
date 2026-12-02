@@ -117,6 +117,11 @@ message ZoektIndexOptions {
 
   // tenant_id is the tenant ID of the repository.
   int64 tenant_id = 14;
+
+  // cache_git_repo retains a shallow clone between indexing jobs to avoid
+  // repeatedly fetching unchanged monorepo content. The indexserver bounds its
+  // lifetime; this option does not change the contents of the search index.
+  bool cache_git_repo = 15;
 }
 
 // ZoektRepositoryBranch describes an indexed branch of a repository.
@@ -146,6 +151,12 @@ message ListResponse {
 // UpdateIndexStatusRequest is the request to the UpdateIndexStatus RPC.
 message UpdateIndexStatusRequest {
   message Repository {
+    enum State {
+      STATE_UNSPECIFIED = 0;
+      STATE_SUCCESS = 1;
+      STATE_FAILURE = 2;
+    }
+
     // repo_id is the Sourcegraph repository ID.
     uint32 repo_id = 1;
 
@@ -154,9 +165,47 @@ message UpdateIndexStatusRequest {
 
     // index_time_unix is the unix timestamp for when the index was created.
     int64 index_time_unix = 3;
+
+    // state describes the outcome of the most recent indexing attempt.
+    //
+    // Unspecified is treated as success by the server for backwards compatibility
+    // with older clients that only reported successful indexing.
+    State state = 4;
+
+    // failure_message describes the most recent indexing failure when state is failure.
+    string failure_message = 5;
+
+    // skipped_files counts the files that the index contains but whose content
+    // was not indexed, summed over all of the repository's shards.
+    //
+    // On failure, it is unset and the counts from the last success remain
+    // valid, because the previous index is still served. On success, it is
+    // set unless reading the counts failed. Shards written by older versions
+    // of Zoekt count as zero.
+    SkippedFiles skipped_files = 6;
   }
 
   repeated Repository repositories = 1;
+}
+
+// SkippedFiles counts the files whose content was not indexed, by reason.
+message SkippedFiles {
+  // too_large counts files larger than the file size limit.
+  SkippedFileCount too_large = 1;
+  // too_small counts files smaller than the minimum file size.
+  SkippedFileCount too_small = 2;
+  // binary counts files that look like binary files.
+  SkippedFileCount binary = 3;
+  // too_many_trigrams counts files with too many distinct trigrams.
+  SkippedFileCount too_many_trigrams = 4;
+}
+
+// SkippedFileCount counts skipped files of one reason.
+message SkippedFileCount {
+  // total counts each skipped file once, even if several branches contain it.
+  uint64 total = 1;
+  // default_branch counts the skipped files on the default branch.
+  uint64 default_branch = 2;
 }
 
 // UpdateIndexStatusResponse is the response from the UpdateIndexStatus RPC.

@@ -103,7 +103,9 @@ func Index(opts Options, bopts index.Options) error {
 	bopts.RepositoryDescription.Branches = []zoekt.RepositoryBranch{{Name: opts.Branch, Version: opts.Commit}}
 	brs := []string{opts.Branch}
 
-	if opts.Incremental && bopts.IncrementalSkipIndexing() {
+	// The branch version is the commit, so without one an unchanged index
+	// state says nothing about whether the archive changed.
+	if opts.Incremental && opts.Commit != "" && bopts.IncrementalSkipIndexing() {
 		return nil
 	}
 
@@ -115,6 +117,13 @@ func Index(opts Options, bopts index.Options) error {
 
 	bopts.RepositoryDescription.Source = opts.Archive
 	var builder *index.Builder
+	// Only Finish after the whole archive has been read. On an input error,
+	// discard staged shards instead of leaving temporary files behind.
+	defer func() {
+		if builder != nil {
+			builder.Abort()
+		}
+	}()
 
 	once := sync.Once{}
 	var onceErr error
@@ -130,14 +139,22 @@ func Index(opts Options, bopts index.Options) error {
 			return onceErr
 		}
 
-		contents, err := io.ReadAll(f)
-		if err != nil {
-			return err
-		}
-
 		name := stripComponents(f.Name, opts.Strip)
 		if name == "" {
 			return nil
+		}
+
+		if bopts.SkipTooLarge(name, f.Size) {
+			return builder.Add(index.Document{
+				Name:       name,
+				Branches:   brs,
+				SkipReason: index.SkipReasonTooLarge,
+			})
+		}
+
+		contents, err := io.ReadAll(f)
+		if err != nil {
+			return err
 		}
 
 		return builder.Add(index.Document{
@@ -161,6 +178,12 @@ func Index(opts Options, bopts index.Options) error {
 		}
 	}
 
+	if builder == nil {
+		// The archive has no files, so index an empty repository.
+		if builder, err = index.NewBuilder(bopts); err != nil {
+			return err
+		}
+	}
 	return builder.Finish()
 }
 
@@ -186,9 +209,9 @@ func isGitOID(s string) bool {
 		return false
 	}
 	for _, r := range s {
-		if !(('0' <= r && r <= '9') ||
-			('a' <= r && r <= 'f') ||
-			('A' <= r && r <= 'F')) {
+		if (r < '0' || r > '9') &&
+			(r < 'a' || r > 'f') &&
+			(r < 'A' || r > 'F') {
 			return false
 		}
 	}
