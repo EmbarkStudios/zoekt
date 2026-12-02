@@ -20,7 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"regexp/syntax"
@@ -39,6 +39,7 @@ import (
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/internal/tenant/systemtenant"
 	"github.com/sourcegraph/zoekt/query"
+	"github.com/sourcegraph/zoekt/search"
 )
 
 var Funcmap = template.FuncMap{
@@ -99,14 +100,12 @@ func AddLineNumbers(content string, lineNum int, isBefore bool) []lineMatch {
 		return nil
 	}
 
-	lines := strings.Split(content, "\n")
+	// Context lines end with a newline. Trim it so it doesn't count as an
+	// extra line when numbering the before context backwards.
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
 	var result []lineMatch
 
 	for i, line := range lines {
-		if i == len(lines)-1 && line == "" {
-			continue
-		}
-
 		var num int
 		if isBefore {
 			num = lineNum - len(lines) + i
@@ -124,6 +123,9 @@ const defaultNumResults = 50
 
 type Server struct {
 	Searcher zoekt.Streamer
+	// Ready reports whether the initial shard load is complete. A nil Ready
+	// function means the Searcher does not load asynchronously and is ready.
+	Ready func() bool
 
 	// Serve HTML interface
 	HTML bool
@@ -169,23 +171,6 @@ type Server struct {
 	lastStatsTS time.Time
 }
 
-func (s *Server) getTemplate(str string) *template.Template {
-	s.templateMu.Lock()
-	defer s.templateMu.Unlock()
-	t := s.templateCache[str]
-	if t != nil {
-		return t
-	}
-
-	t, err := template.New("cache").Parse(str)
-	if err != nil {
-		log.Printf("html template parse error: %v", err)
-		t = template.Must(template.New("empty").Parse(""))
-	}
-	s.templateCache[str] = t
-	return t
-}
-
 func (s *Server) getTextTemplate(str string) *texttemplate.Template {
 	s.templateMu.Lock()
 	defer s.templateMu.Unlock()
@@ -196,7 +181,7 @@ func (s *Server) getTextTemplate(str string) *texttemplate.Template {
 
 	t, err := index.ParseTemplate(str)
 	if err != nil {
-		log.Printf("text template parse error: %v", err)
+		slog.Warn("text template parse error", "error", err)
 		t = texttemplate.Must(texttemplate.New("empty").Parse(""))
 	}
 	s.textTemplateCache[str] = t
@@ -237,12 +222,22 @@ func NewMux(s *Server) (*http.ServeMux, error) {
 		mux.HandleFunc("/print", s.servePrint)
 	}
 	if s.RPC {
-		mux.Handle("/api/", http.StripPrefix("/api", zjson.JSONServer(traceAwareSearcher{s.Searcher})))
+		mux.Handle("/api/", http.StripPrefix("/api", zjson.JSONServer(s.Searcher)))
 	}
 
 	mux.HandleFunc("/healthz", s.serveHealthz)
+	mux.HandleFunc("/readyz", s.serveReadyz)
 
 	return mux, nil
+}
+
+func (s *Server) serveReadyz(w http.ResponseWriter, _ *http.Request) {
+	if s.Ready != nil && !s.Ready() {
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) serveHealthz(w http.ResponseWriter, r *http.Request) {
@@ -252,7 +247,12 @@ func (s *Server) serveHealthz(w http.ResponseWriter, r *http.Request) {
 	// We need to use WithUnsafeContext here because we want to perform a full
 	// search returning results. The result of this search is not used for anything
 	// other than determining if the server is healthy.
-	result, err := s.Searcher.Search(systemtenant.WithUnsafeContext(r.Context()), q, opts)
+	//
+	// WithHealthCheck skips the search scheduler. Kubernetes uses this endpoint
+	// as a liveness probe, and a probe queued behind user searches times out
+	// under load and gets a busy but healthy process killed.
+	ctx := search.WithHealthCheck(systemtenant.WithUnsafeContext(r.Context()))
+	result, err := s.Searcher.Search(ctx, q, opts)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("not ready: %v", err), http.StatusInternalServerError)
 		return
@@ -585,6 +585,7 @@ func (s *Server) serveListReposErr(q query.Q, qStr string, r *http.Request) (*Re
 			Size:       r.Stats.ContentBytes,
 			MemorySize: r.Stats.IndexBytes,
 			Files:      int64(r.Stats.Documents),
+			Metadata:   r.Repository.Metadata,
 		}
 		for _, b := range r.Repository.Branches {
 			var buf bytes.Buffer
@@ -630,7 +631,7 @@ func (s *Server) servePrintErr(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	if branchStr := qvals.Get("b"); branchStr != "" {
-		qs = append(qs, &query.Branch{Pattern: branchStr})
+		qs = append(qs, &query.Branch{Pattern: branchStr, Exact: true})
 	}
 
 	q := &query.And{Children: qs}

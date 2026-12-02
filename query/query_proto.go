@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"regexp/syntax"
 
-	"github.com/RoaringBitmap/roaring"
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/grafana/regexp"
 
 	webserverv1 "github.com/sourcegraph/zoekt/grpc/protos/zoekt/webserver/v1"
@@ -48,6 +48,8 @@ func QToProto(q Q) *webserverv1.Q {
 		return &webserverv1.Q{Query: &webserverv1.Q_Branch{Branch: v.ToProto()}}
 	case *Boost:
 		return &webserverv1.Q{Query: &webserverv1.Q_Boost{Boost: v.ToProto()}}
+	case *Meta:
+		return &webserverv1.Q{Query: &webserverv1.Q_Meta{Meta: v.ToProto()}}
 	default:
 		// The following nodes do not have a proto representation:
 		// - caseQ: only used internally, not by the RPC layer
@@ -56,6 +58,10 @@ func QToProto(q Q) *webserverv1.Q {
 }
 
 func QFromProto(p *webserverv1.Q) (Q, error) {
+	if p == nil {
+		return nil, fmt.Errorf("query node is missing")
+	}
+
 	switch v := p.Query.(type) {
 	case *webserverv1.Q_RawConfig:
 		return RawConfigFromProto(v.RawConfig), nil
@@ -96,7 +102,7 @@ func QFromProto(p *webserverv1.Q) (Q, error) {
 	case *webserverv1.Q_Meta:
 		return MetaFromProto(v.Meta)
 	default:
-		panic(fmt.Sprintf("unknown query node %T", p.Query))
+		return nil, fmt.Errorf("unknown query node %T", p.Query)
 	}
 }
 
@@ -115,7 +121,7 @@ func RegexpFromProto(p *webserverv1.Regexp) (*Regexp, error) {
 
 func (r *Regexp) ToProto() *webserverv1.Regexp {
 	return &webserverv1.Regexp{
-		Regexp:        r.Regexp.String(),
+		Regexp:        r.RegexpString(),
 		FileName:      r.FileName,
 		Content:       r.Content,
 		CaseSensitive: r.CaseSensitive,
@@ -128,9 +134,13 @@ func SymbolFromProto(p *webserverv1.Symbol) (*Symbol, error) {
 		return nil, err
 	}
 
-	return &Symbol{
+	symbol := &Symbol{
 		Expr: expr,
-	}, nil
+	}
+	if err := symbol.Validate(); err != nil {
+		return nil, err
+	}
+	return symbol, nil
 }
 
 func (s *Symbol) ToProto() *webserverv1.Symbol {
@@ -386,6 +396,13 @@ func MetaFromProto(p *webserverv1.Meta) (*Meta, error) {
 		Field: p.GetKey(),
 		Value: re,
 	}, nil
+}
+
+func (q *Meta) ToProto() *webserverv1.Meta {
+	return &webserverv1.Meta{
+		Key:   q.Field,
+		Value: q.Value.String(),
+	}
 }
 
 func (q *Boost) ToProto() *webserverv1.Boost {

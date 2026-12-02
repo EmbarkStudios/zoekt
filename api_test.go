@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/gob"
 	"encoding/json"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -87,7 +88,7 @@ func benchmarkEncoding(data any) func(*testing.B) {
 
 func TestSizeBytesSearchResult(t *testing.T) {
 	sr := SearchResult{
-		Stats:    Stats{},    // 129 bytes
+		Stats:    Stats{},    // 137 bytes
 		Progress: Progress{}, // 16 bytes
 		Files: []FileMatch{{ // 24 bytes + 460 bytes
 			Score:       0,   // 8 bytes
@@ -118,7 +119,7 @@ func TestSizeBytesSearchResult(t *testing.T) {
 		LineFragments: nil, // 48 bytes
 	}
 
-	var wantBytes uint64 = 725
+	var wantBytes uint64 = 733
 	if sr.SizeBytes() != wantBytes {
 		t.Fatalf("want %d, got %d", wantBytes, sr.SizeBytes())
 	}
@@ -177,15 +178,12 @@ func TestSearchOptions_String(t *testing.T) {
 		switch f.Kind() {
 		case reflect.Bool:
 			f.SetBool(true)
-		case reflect.Int:
+		case reflect.Int, reflect.Int8:
 			f.SetInt(1)
 		case reflect.Int64:
 			f.SetInt(1)
 		case reflect.Float64:
 			f.SetFloat(1)
-		case reflect.Map:
-			// Only map is SpanContext
-			f.Set(reflect.ValueOf(map[string]string{"key": "value"}))
 		default:
 			t.Fatalf("add support for %s field (%s)", f.Kind(), name)
 		}
@@ -489,5 +487,115 @@ func TestRepositoryUnmarshalJSONStackOverflowFix(t *testing.T) {
 
 	if nestedSubmodule.ID != 33333 {
 		t.Errorf("Expected nested-submodule ID 33333, got %d", nestedSubmodule.ID)
+	}
+}
+
+func TestParseRepoID(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    uint32
+		wantErr bool
+	}{
+		{in: "1", want: 1},
+		{in: "0", want: 0},
+		{in: "4294967295", want: math.MaxUint32},
+		{in: "", wantErr: true},
+		{in: "4294967296", wantErr: true},
+		{in: "-1", wantErr: true},
+		{in: "12abc", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			got, err := ParseRepoID(tc.in)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ParseRepoID(%q) error = %v, wantErr %v", tc.in, err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Fatalf("ParseRepoID(%q) = %d, want %d", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// The JSON ID and TenantID are authoritative. RawConfig only fills them in for
+// old shards that lack them, and invalid values there are ignored.
+func TestRepositoryUnmarshalJSON_RawConfigIDs(t *testing.T) {
+	type testCase struct {
+		name         string
+		data         string
+		wantID       uint32
+		wantTenantID int
+	}
+	cases := []testCase{{
+		name:         "legacy shard without fields",
+		data:         `{"name":"r","rawconfig":{"repoid":"12","tenantID":"3"}}`,
+		wantID:       12,
+		wantTenantID: 3,
+	}, {
+		name:         "fields win over raw config",
+		data:         `{"name":"r","ID":7,"TenantID":5,"rawconfig":{"repoid":"12","tenantID":"3"}}`,
+		wantID:       7,
+		wantTenantID: 5,
+	}}
+	for _, v := range []string{"4294967296", "abc", ""} {
+		cases = append(cases, testCase{
+			name:         "invalid raw config " + v,
+			data:         `{"name":"r","ID":7,"TenantID":5,"rawconfig":{"repoid":"` + v + `","tenantID":"` + v + `"}}`,
+			wantID:       7,
+			wantTenantID: 5,
+		})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var repo Repository
+			if err := json.Unmarshal([]byte(tc.data), &repo); err != nil {
+				t.Fatal(err)
+			}
+			if repo.ID != tc.wantID || repo.TenantID != tc.wantTenantID {
+				t.Fatalf("got ID %d TenantID %d, want %d %d", repo.ID, repo.TenantID, tc.wantID, tc.wantTenantID)
+			}
+		})
+	}
+}
+
+// zoekt-sourcegraph-indexserver sets both "priority" and "latestCommitDate".
+// The commit date ranks the repository, but its priority still orders shards
+// and is reported with its results.
+func TestRepositoryUnmarshalJSON_Priority(t *testing.T) {
+	date := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name         string
+		rawConfig    map[string]string
+		wantPriority float64
+		wantRank     uint16
+	}{{
+		name:         "priority",
+		rawConfig:    map[string]string{"priority": "5000"},
+		wantPriority: 5000,
+		wantRank:     math.MaxUint16 / 2,
+	}, {
+		name:         "priority and latestCommitDate",
+		rawConfig:    map[string]string{"priority": "5000", "latestCommitDate": "1"},
+		wantPriority: 5000,
+		wantRank:     monthsSince1970(date),
+	}, {
+		name:         "latestCommitDate",
+		rawConfig:    map[string]string{"latestCommitDate": "1"},
+		wantPriority: 0,
+		wantRank:     monthsSince1970(date),
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(&Repository{Name: "r", LatestCommitDate: date, RawConfig: tc.rawConfig})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var repo Repository
+			if err := json.Unmarshal(data, &repo); err != nil {
+				t.Fatal(err)
+			}
+			if repo.GetPriority() != tc.wantPriority || repo.Rank != tc.wantRank {
+				t.Fatalf("got priority %v rank %d, want %v %d", repo.GetPriority(), repo.Rank, tc.wantPriority, tc.wantRank)
+			}
+		})
 	}
 }

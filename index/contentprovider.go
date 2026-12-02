@@ -16,7 +16,9 @@ package index
 
 import (
 	"bytes"
+	"fmt"
 	"log"
+	"log/slog"
 	"path"
 	"slices"
 	"sort"
@@ -27,8 +29,6 @@ import (
 	"github.com/sourcegraph/zoekt/internal/ctags"
 )
 
-var _ = log.Println
-
 // contentProvider is an abstraction to treat matches for names and
 // content with the same code.
 type contentProvider struct {
@@ -36,7 +36,6 @@ type contentProvider struct {
 	stats *zoekt.Stats
 
 	// mutable
-	err      error
 	idx      uint32
 	_data    []byte
 	_nl      []uint32
@@ -58,10 +57,34 @@ func (p *contentProvider) setDocument(docID uint32) {
 	p._data = nil
 }
 
+// panicCorrupt stops a search as soon as it detects a corrupt shard invariant.
+// searchOneShard recovers the panic at the shard boundary, logs the error with
+// the query and stack trace, and increments Stats.Crashes. Callers therefore get
+// partial results with an explicit crashed-shard signal rather than a silent
+// non-match.
+func (p *contentProvider) panicCorrupt(err error) {
+	shard := "unknown"
+	if p.id.file != nil {
+		shard = p.id.file.Name()
+	}
+	repo := "unknown"
+	if p.idx < uint32(len(p.id.repos)) {
+		repoID := p.id.repos[p.idx]
+		if int(repoID) < len(p.id.repoMetaData) {
+			repo = p.id.repoMetaData[repoID].Name
+		}
+	}
+	panic(fmt.Errorf("corrupt shard %q while searching repository %q, document %d: %w", shard, repo, p.idx, err))
+}
+
 func (p *contentProvider) docSections() []DocumentSection {
 	if p._sects == nil {
 		var sz uint32
-		p._sects, sz, p.err = p.id.readDocSections(p.idx, p._sectBuf)
+		var err error
+		p._sects, sz, err = p.id.readDocSections(p.idx, p._sectBuf)
+		if err != nil {
+			p.panicCorrupt(fmt.Errorf("reading document sections: %w", err))
+		}
 		p.stats.ContentBytesLoaded += int64(sz)
 		p._sectBuf = p._sects
 	}
@@ -71,7 +94,11 @@ func (p *contentProvider) docSections() []DocumentSection {
 func (p *contentProvider) newlines() newlines {
 	if p._nl == nil {
 		var sz uint32
-		p._nl, sz, p.err = p.id.readNewlines(p.idx, p._nlBuf)
+		var err error
+		p._nl, sz, err = p.id.readNewlines(p.idx, p._nlBuf)
+		if err != nil {
+			p.panicCorrupt(fmt.Errorf("reading newline offsets: %w", err))
+		}
 		p._nlBuf = p._nl
 		p.stats.ContentBytesLoaded += int64(sz)
 	}
@@ -84,7 +111,11 @@ func (p *contentProvider) data(fileName bool) []byte {
 	}
 
 	if p._data == nil {
-		p._data, p.err = p.id.readContents(p.idx)
+		var err error
+		p._data, err = p.id.readContents(p.idx)
+		if err != nil {
+			p.panicCorrupt(fmt.Errorf("reading content: %w", err))
+		}
 		p.stats.FilesLoaded++
 		p.stats.ContentBytesLoaded += int64(len(p._data))
 	}
@@ -95,45 +126,102 @@ func (p *contentProvider) data(fileName bool) []byte {
 // runes (relative to document start). If filename is set, the corpus
 // is the set of filenames, with the document being the name itself.
 func (p *contentProvider) findOffset(filename bool, r uint32) uint32 {
-	if p.id.metaData.PlainASCII {
-		return r
-	}
-
-	sample := p.id.runeOffsets
-	runeEnds := p.id.fileEndRunes
-	fileStartByte := p.id.boundaries[p.idx]
+	var sample runeOffsetMap
+	var runeEnds []uint32
+	var fileStartByte, fileEndByte uint32
+	kind := "content"
 	if filename {
 		sample = p.id.fileNameRuneOffsets
 		runeEnds = p.id.fileNameEndRunes
 		fileStartByte = p.id.fileNameIndex[p.idx]
+		fileEndByte = p.id.fileNameIndex[p.idx+1]
+		kind = "filename"
+	} else {
+		sample = p.id.runeOffsets
+		runeEnds = p.id.fileEndRunes
+		fileStartByte = p.id.boundaries[p.idx]
+		fileEndByte = p.id.boundaries[p.idx+1]
 	}
 
-	absR := r
-	if p.idx > 0 {
-		absR += runeEnds[p.idx-1]
+	if p.id.metaData.PlainASCII {
+		if r > fileEndByte-fileStartByte {
+			p.panicCorrupt(fmt.Errorf("%s rune offset %d is after file size %d", kind, r, fileEndByte-fileStartByte))
+			return 0
+		}
+		return r
 	}
+
+	absR64 := uint64(r)
+	if p.idx > 0 {
+		absR64 += uint64(runeEnds[p.idx-1])
+	}
+	if absR64 > uint64(^uint32(0)) {
+		p.panicCorrupt(fmt.Errorf("%s rune offset %d overflows the corpus rune offset", kind, r))
+		return 0
+	}
+	absR := uint32(absR64)
 
 	byteOff, left := sample.lookup(absR)
 
 	var data []byte
 
+	// A sample in an earlier file can be replaced by this file's exact start.
+	if r < left {
+		byteOff = uint64(fileStartByte)
+		left = r
+	}
+
 	if filename {
-		data = p.id.fileNameContent[byteOff:]
-	} else {
-		data, p.err = p.id.readContentSlice(byteOff, 3*runeOffsetFrequency)
-		if p.err != nil {
+		if byteOff > uint64(len(p.id.fileNameContent)) {
+			p.panicCorrupt(fmt.Errorf("filename rune offset %d maps to byte offset %d past filename data size %d", absR, byteOff, len(p.id.fileNameContent)))
 			return 0
+		}
+		data = p.id.fileNameContent[uint32(byteOff):]
+		if byteOff <= uint64(fileEndByte) {
+			data = data[:min(uint64(len(data)), uint64(fileEndByte)-byteOff)]
+		}
+	} else {
+		corpusEnd := p.id.boundaries[len(p.id.boundaries)-1]
+		if byteOff > uint64(corpusEnd) {
+			p.panicCorrupt(fmt.Errorf("content rune offset %d maps to byte offset %d past content data size %d", absR, byteOff, corpusEnd))
+			return 0
+		}
+		if left > 0 {
+			// Each remaining rune can occupy up to utf8.UTFMax bytes.
+			sz := min(utf8.UTFMax*left, corpusEnd-uint32(byteOff))
+			var err error
+			data, err = p.id.readContentSlice(uint32(byteOff), sz)
+			if err != nil {
+				p.panicCorrupt(fmt.Errorf("content rune offset %d cannot load bytes at offset %d: %w", absR, byteOff, err))
+				return 0
+			}
+			if byteOff <= uint64(fileEndByte) {
+				data = data[:min(uint64(len(data)), uint64(fileEndByte)-byteOff)]
+			}
 		}
 	}
 	for left > 0 {
+		if len(data) == 0 {
+			p.panicCorrupt(fmt.Errorf("%s rune offset %d has no decode bytes at byte offset %d", kind, absR, byteOff))
+			return 0
+		}
 		_, sz := utf8.DecodeRune(data)
-		byteOff += uint32(sz)
+		byteOff += uint64(sz)
 		data = data[sz:]
 		left--
 	}
 
-	byteOff -= fileStartByte
-	return byteOff
+	if byteOff < uint64(fileStartByte) {
+		p.panicCorrupt(fmt.Errorf("%s rune offset %d maps to byte offset %d before file start %d", kind, absR, byteOff, fileStartByte))
+		return 0
+	}
+	if byteOff > uint64(fileEndByte) {
+		p.panicCorrupt(fmt.Errorf("%s rune offset %d maps to byte offset %d after file end %d", kind, absR, byteOff, fileEndByte))
+		return 0
+	}
+
+	byteOff -= uint64(fileStartByte)
+	return uint32(byteOff)
 }
 
 // fillMatches converts the internal candidateMatch slice into our API's LineMatch.
@@ -320,45 +408,27 @@ func (p *contentProvider) fillContentMatches(ms []*candidateMatch, numContextLin
 func (p *contentProvider) fillContentChunkMatches(ms []*candidateMatch, numContextLines int, language string, opts *zoekt.SearchOptions) []zoekt.ChunkMatch {
 	data := p.data(false)
 
-	// columnHelper prevents O(len(ms) * len(data)) lookups for all columns.
-	// However, it depends on ms being sorted by byteOffset and non-overlapping.
-	// This invariant is true at the time of writing, but we conservatively
-	// enforce this. Note: chunkCandidates preserves the sorting so safe to
-	// transform now.
-	columnHelper := columnHelper{data: data}
+	// chunkCandidates resolves lines and columns with cursors that avoid
+	// O(len(ms) * len(data)) lookups. However, they depend on ms being sorted
+	// by byteOffset and non-overlapping. This invariant is true at the time of
+	// writing, but we conservatively enforce sorting.
 	if !sort.IsSorted((sortByOffsetSlice)(ms)) {
-		log.Printf("WARN: performance invariant violated. candidate matches are not sorted in fillContentChunkMatches. Report to developers.")
+		slog.Warn("performance invariant violated: candidate matches are not sorted in fillContentChunkMatches, report to developers")
 		sort.Sort((sortByOffsetSlice)(ms))
 	}
 
 	newlines := p.newlines()
-	chunks := chunkCandidates(ms, newlines, numContextLines)
+	chunks, ranges := chunkCandidates(ms, newlines, data, numContextLines)
 	chunkMatches := make([]zoekt.ChunkMatch, 0, len(chunks))
+	candidateStart := 0
 	for _, chunk := range chunks {
-		ranges := make([]zoekt.Range, 0, len(chunk.candidates))
-		for _, cm := range chunk.candidates {
-			startOffset := cm.byteOffset
-			endOffset := cm.byteOffset + cm.byteMatchSz
-			startLine, endLine := newlines.offsetRangeToLineRange(startOffset, endOffset)
-
-			ranges = append(ranges, zoekt.Range{
-				Start: zoekt.Location{
-					ByteOffset: startOffset,
-					LineNumber: uint32(startLine),
-					Column:     columnHelper.get(int(newlines.lineStart(startLine)), startOffset),
-				},
-				End: zoekt.Location{
-					ByteOffset: endOffset,
-					LineNumber: uint32(endLine),
-					Column:     columnHelper.get(int(newlines.lineStart(endLine)), endOffset),
-				},
-			})
-		}
+		chunkCandidates := ms[candidateStart:chunk.endCandidate]
+		chunkRanges := ranges[candidateStart:chunk.endCandidate:chunk.endCandidate]
 
 		firstLineNumber := max(int(chunk.firstLine)-numContextLines, 1)
 		firstLineStart := newlines.lineStart(firstLineNumber)
 
-		chunkScore, symbolInfo := p.scoreChunk(chunk.candidates, language, opts)
+		chunkScore, symbolInfo := p.scoreChunk(chunkCandidates, chunkRanges, language, opts)
 		chunkMatches = append(chunkMatches, zoekt.ChunkMatch{
 			Content: newlines.getLines(data, firstLineNumber, int(chunk.lastLine)+numContextLines+1),
 			ContentStart: zoekt.Location{
@@ -367,22 +437,65 @@ func (p *contentProvider) fillContentChunkMatches(ms []*candidateMatch, numConte
 				Column:     1,
 			},
 			FileName:      false,
-			Ranges:        ranges,
+			Ranges:        chunkRanges,
 			SymbolInfo:    symbolInfo,
 			BestLineMatch: uint32(chunkScore.bestLine),
 			Score:         chunkScore.score,
 			DebugScore:    chunkScore.debugScore,
 		})
+		candidateStart = chunk.endCandidate
 	}
 	return chunkMatches
 }
 
 type candidateChunk struct {
-	candidates []*candidateMatch
-	firstLine  uint32 // 1-based, inclusive
-	lastLine   uint32 // 1-based, inclusive
-	minOffset  uint32 // 0-based, inclusive
-	maxOffset  uint32 // 0-based, exclusive
+	endCandidate int    // 0-based, exclusive index into the sorted candidate slice
+	firstLine    uint32 // 1-based, inclusive
+	lastLine     uint32 // 1-based, inclusive
+	minOffset    uint32 // 0-based, inclusive
+	maxOffset    uint32 // 0-based, exclusive
+}
+
+// lineNumberCursor is like newlines.atOffset, but amortizes lookups for
+// nondecreasing offsets. It reuses the current line and only binary-searches
+// once an offset passes the next newline, so many matches on the same line
+// cost O(1) each.
+type lineNumberCursor struct {
+	newlines newlines
+	// next is the index into newlines.locs of the newline ending the line
+	// returned by the last lookup.
+	next int
+}
+
+// atOffset returns the line containing the offset. If the offset lands on
+// the newline ending line M, we return M.
+func (c *lineNumberCursor) atOffset(offset uint32) int {
+	if c.next > 0 && c.newlines.locs[c.next-1] >= offset {
+		// offset moved backwards past a newline, which violates our input
+		// invariant. Restart the search so we stay correct, just slower.
+		c.next = 0
+	}
+
+	if c.next < len(c.newlines.locs) && c.newlines.locs[c.next] >= offset {
+		return c.next + 1
+	}
+
+	start := c.next
+	c.next += sort.Search(len(c.newlines.locs)-start, func(i int) bool {
+		return c.newlines.locs[start+i] >= offset
+	})
+	return c.next + 1
+}
+
+// offsetRangeToLineRange returns range of lines that fully contains the given byte range.
+// The inputs are 0-based byte offsets into the file representing the (exclusive) range [startOffset, endOffset).
+// The return values are 1-based line numbers representing the (inclusive) range [startLine, endLine].
+func (c *lineNumberCursor) offsetRangeToLineRange(startOffset, endOffset uint32) (startLine, endLine int) {
+	startLine = c.atOffset(startOffset)
+	endLine = c.atOffset(
+		max(startOffset, max(endOffset, 1)-1), // clamp endOffset and prevent underflow
+	)
+	return startLine, endLine
 }
 
 // chunkCandidates groups a set of sorted, non-overlapping candidate matches by line number. Adjacent
@@ -390,36 +503,54 @@ type candidateChunk struct {
 // it to overlap with an adjacent chunk.
 //
 // input invariants: ms is sorted by byteOffset and is non overlapping with respect to endOffset.
-// output invariants: if you flatten candidates the input invariant is retained.
-func chunkCandidates(ms []*candidateMatch, newlines newlines, numContextLines int) []candidateChunk {
+// output invariants: the candidate spans and ranges retain the input ordering.
+func chunkCandidates(ms []*candidateMatch, newlines newlines, data []byte, numContextLines int) ([]candidateChunk, []zoekt.Range) {
 	var chunks []candidateChunk
+	ranges := make([]zoekt.Range, 0, len(ms))
+	// Both cursors rely on the input invariant to amortize their lookups
+	// across matches.
+	lineCursor := lineNumberCursor{newlines: newlines}
+	columns := columnHelper{data: data}
 
-	for _, m := range ms {
+	for i, m := range ms {
 		startOffset := m.byteOffset
 		endOffset := m.byteOffset + m.byteMatchSz
-		firstLine, lastLine := newlines.offsetRangeToLineRange(startOffset, endOffset)
+		firstLine, lastLine := lineCursor.offsetRangeToLineRange(startOffset, endOffset)
+
+		ranges = append(ranges, zoekt.Range{
+			Start: zoekt.Location{
+				ByteOffset: startOffset,
+				LineNumber: uint32(firstLine),
+				Column:     columns.get(int(newlines.lineStart(firstLine)), startOffset),
+			},
+			End: zoekt.Location{
+				ByteOffset: endOffset,
+				LineNumber: uint32(lastLine),
+				Column:     columns.get(int(newlines.lineStart(lastLine)), endOffset),
+			},
+		})
 
 		if len(chunks) > 0 && int(chunks[len(chunks)-1].lastLine)+numContextLines >= firstLine-numContextLines {
 			// If a new chunk created with the current candidateMatch would
 			// overlap with the previous chunk, instead add the candidateMatch
 			// to the last chunk and extend end of the last chunk.
 			last := &chunks[len(chunks)-1]
-			last.candidates = append(last.candidates, m)
+			last.endCandidate = i + 1
 			if last.maxOffset < endOffset {
 				last.lastLine = uint32(lastLine)
 				last.maxOffset = uint32(endOffset)
 			}
 		} else {
 			chunks = append(chunks, candidateChunk{
-				firstLine:  uint32(firstLine),
-				lastLine:   uint32(lastLine),
-				minOffset:  startOffset,
-				maxOffset:  endOffset,
-				candidates: []*candidateMatch{m},
+				endCandidate: i + 1,
+				firstLine:    uint32(firstLine),
+				lastLine:     uint32(lastLine),
+				minOffset:    startOffset,
+				maxOffset:    endOffset,
 			})
 		}
 	}
-	return chunks
+	return chunks, ranges
 }
 
 // columnHelper is a helper struct which caches the number of runes last
@@ -490,17 +621,6 @@ func (nls newlines) lineStart(lineNumber int) uint32 {
 	} else {
 		return nls.locs[startIdx] + 1
 	}
-}
-
-// offsetRangeToLineRange returns range of lines that fully contains the given byte range.
-// The inputs are 0-based byte offsets into the file representing the (exclusive) range [startOffset, endOffset).
-// The return values are 1-based line numbers representing the (inclusive) range [startLine, endLine].
-func (nls newlines) offsetRangeToLineRange(startOffset, endOffset uint32) (startLine, endLine int) {
-	startLine = nls.atOffset(startOffset)
-	endLine = nls.atOffset(
-		max(startOffset, max(endOffset, 1)-1), // clamp endOffset and prevent underflow
-	)
-	return startLine, endLine
 }
 
 // getLines returns a slice of data containing the lines [low, high).
@@ -871,15 +991,25 @@ func scoreSymbolKind(language string, filename []byte, sym []byte, kind ctags.Sy
 
 type matchScoreSlice []zoekt.LineMatch
 
-func (m matchScoreSlice) Len() int           { return len(m) }
-func (m matchScoreSlice) Swap(i, j int)      { m[i], m[j] = m[j], m[i] }
-func (m matchScoreSlice) Less(i, j int) bool { return m[i].Score > m[j].Score }
+func (m matchScoreSlice) Len() int      { return len(m) }
+func (m matchScoreSlice) Swap(i, j int) { m[i], m[j] = m[j], m[i] }
+func (m matchScoreSlice) Less(i, j int) bool {
+	if m[i].Score != m[j].Score {
+		return m[i].Score > m[j].Score
+	}
+	return m[i].LineNumber < m[j].LineNumber
+}
 
 type chunkMatchScoreSlice []zoekt.ChunkMatch
 
-func (m chunkMatchScoreSlice) Len() int           { return len(m) }
-func (m chunkMatchScoreSlice) Swap(i, j int)      { m[i], m[j] = m[j], m[i] }
-func (m chunkMatchScoreSlice) Less(i, j int) bool { return m[i].Score > m[j].Score }
+func (m chunkMatchScoreSlice) Len() int      { return len(m) }
+func (m chunkMatchScoreSlice) Swap(i, j int) { m[i], m[j] = m[j], m[i] }
+func (m chunkMatchScoreSlice) Less(i, j int) bool {
+	if m[i].Score != m[j].Score {
+		return m[i].Score > m[j].Score
+	}
+	return m[i].ContentStart.ByteOffset < m[j].ContentStart.ByteOffset
+}
 
 type fileMatchesByScore []zoekt.FileMatch
 
@@ -887,10 +1017,13 @@ func (m fileMatchesByScore) Len() int           { return len(m) }
 func (m fileMatchesByScore) Swap(i, j int)      { m[i], m[j] = m[j], m[i] }
 func (m fileMatchesByScore) Less(i, j int) bool { return m[i].Score > m[j].Score }
 
+// sortMatchesByScore sorts ms by descending score. BM25 can give several
+// matches the same score, so ties are broken by position in the file.
 func sortMatchesByScore(ms []zoekt.LineMatch) {
 	sort.Sort(matchScoreSlice(ms))
 }
 
+// sortChunkMatchesByScore is like sortMatchesByScore for chunk matches.
 func sortChunkMatchesByScore(ms []zoekt.ChunkMatch) {
 	sort.Sort(chunkMatchScoreSlice(ms))
 }

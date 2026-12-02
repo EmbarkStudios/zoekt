@@ -17,6 +17,7 @@ package zoekt // import "github.com/sourcegraph/zoekt"
 import (
 	"math/rand"
 	"reflect"
+	"strings"
 
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -218,11 +219,14 @@ func (s *Symbol) ToProto() *webserverv1.SymbolInfo {
 		return nil
 	}
 
+	// Sym is a slice of the file's content, which zoekt indexes even when it
+	// isn't valid UTF-8. Proto string fields must be valid UTF-8, or the whole
+	// response fails to marshal.
 	return &webserverv1.SymbolInfo{
-		Sym:        s.Sym,
-		Kind:       s.Kind,
-		Parent:     s.Parent,
-		ParentKind: s.ParentKind,
+		Sym:        strings.ToValidUTF8(s.Sym, "\uFFFD"),
+		Kind:       strings.ToValidUTF8(s.Kind, "\uFFFD"),
+		Parent:     strings.ToValidUTF8(s.Parent, "\uFFFD"),
+		ParentKind: strings.ToValidUTF8(s.ParentKind, "\uFFFD"),
 	}
 }
 
@@ -286,51 +290,53 @@ func (fr FlushReason) Generate(rand *rand.Rand, size int) reflect.Value {
 
 func StatsFromProto(p *webserverv1.Stats) Stats {
 	return Stats{
-		ContentBytesLoaded:    p.GetContentBytesLoaded(),
-		IndexBytesLoaded:      p.GetIndexBytesLoaded(),
-		Crashes:               int(p.GetCrashes()),
-		Duration:              p.GetDuration().AsDuration(),
-		FileCount:             int(p.GetFileCount()),
-		ShardFilesConsidered:  int(p.GetShardFilesConsidered()),
-		FilesConsidered:       int(p.GetFilesConsidered()),
-		FilesLoaded:           int(p.GetFilesLoaded()),
-		FilesSkipped:          int(p.GetFilesSkipped()),
-		ShardsScanned:         int(p.GetShardsScanned()),
-		ShardsSkipped:         int(p.GetShardsSkipped()),
-		ShardsSkippedFilter:   int(p.GetShardsSkippedFilter()),
-		MatchCount:            int(p.GetMatchCount()),
-		NgramMatches:          int(p.GetNgramMatches()),
-		NgramLookups:          int(p.GetNgramLookups()),
-		Wait:                  p.GetWait().AsDuration(),
-		MatchTreeConstruction: p.GetMatchTreeConstruction().AsDuration(),
-		MatchTreeSearch:       p.GetMatchTreeSearch().AsDuration(),
-		RegexpsConsidered:     int(p.GetRegexpsConsidered()),
-		FlushReason:           FlushReasonFromProto(p.GetFlushReason()),
+		ContentBytesLoaded:            p.GetContentBytesLoaded(),
+		IndexBytesLoaded:              p.GetIndexBytesLoaded(),
+		Crashes:                       int(p.GetCrashes()),
+		Duration:                      p.GetDuration().AsDuration(),
+		FileCount:                     int(p.GetFileCount()),
+		ShardFilesConsidered:          int(p.GetShardFilesConsidered()),
+		FilesConsidered:               int(p.GetFilesConsidered()),
+		FilesLoaded:                   int(p.GetFilesLoaded()),
+		FilesSkipped:                  int(p.GetFilesSkipped()),
+		FilesSkippedDueToCancellation: int(p.GetFilesSkippedDueToCancellation()),
+		ShardsScanned:                 int(p.GetShardsScanned()),
+		ShardsSkipped:                 int(p.GetShardsSkipped()),
+		ShardsSkippedFilter:           int(p.GetShardsSkippedFilter()),
+		MatchCount:                    int(p.GetMatchCount()),
+		NgramMatches:                  int(p.GetNgramMatches()),
+		NgramLookups:                  int(p.GetNgramLookups()),
+		Wait:                          p.GetWait().AsDuration(),
+		MatchTreeConstruction:         p.GetMatchTreeConstruction().AsDuration(),
+		MatchTreeSearch:               p.GetMatchTreeSearch().AsDuration(),
+		RegexpsConsidered:             int(p.GetRegexpsConsidered()),
+		FlushReason:                   FlushReasonFromProto(p.GetFlushReason()),
 	}
 }
 
 func (s *Stats) ToProto() *webserverv1.Stats {
 	return &webserverv1.Stats{
-		ContentBytesLoaded:    s.ContentBytesLoaded,
-		IndexBytesLoaded:      s.IndexBytesLoaded,
-		Crashes:               int64(s.Crashes),
-		Duration:              durationpb.New(s.Duration),
-		FileCount:             int64(s.FileCount),
-		ShardFilesConsidered:  int64(s.ShardFilesConsidered),
-		FilesConsidered:       int64(s.FilesConsidered),
-		FilesLoaded:           int64(s.FilesLoaded),
-		FilesSkipped:          int64(s.FilesSkipped),
-		ShardsScanned:         int64(s.ShardsScanned),
-		ShardsSkipped:         int64(s.ShardsSkipped),
-		ShardsSkippedFilter:   int64(s.ShardsSkippedFilter),
-		MatchCount:            int64(s.MatchCount),
-		NgramMatches:          int64(s.NgramMatches),
-		NgramLookups:          int64(s.NgramLookups),
-		Wait:                  durationpb.New(s.Wait),
-		MatchTreeConstruction: durationpb.New(s.MatchTreeConstruction),
-		MatchTreeSearch:       durationpb.New(s.MatchTreeSearch),
-		RegexpsConsidered:     int64(s.RegexpsConsidered),
-		FlushReason:           s.FlushReason.ToProto(),
+		ContentBytesLoaded:            s.ContentBytesLoaded,
+		IndexBytesLoaded:              s.IndexBytesLoaded,
+		Crashes:                       int64(s.Crashes),
+		Duration:                      durationpb.New(s.Duration),
+		FileCount:                     int64(s.FileCount),
+		ShardFilesConsidered:          int64(s.ShardFilesConsidered),
+		FilesConsidered:               int64(s.FilesConsidered),
+		FilesLoaded:                   int64(s.FilesLoaded),
+		FilesSkipped:                  int64(s.FilesSkipped),
+		FilesSkippedDueToCancellation: int64(s.FilesSkippedDueToCancellation),
+		ShardsScanned:                 int64(s.ShardsScanned),
+		ShardsSkipped:                 int64(s.ShardsSkipped),
+		ShardsSkippedFilter:           int64(s.ShardsSkippedFilter),
+		MatchCount:                    int64(s.MatchCount),
+		NgramMatches:                  int64(s.NgramMatches),
+		NgramLookups:                  int64(s.NgramLookups),
+		Wait:                          durationpb.New(s.Wait),
+		MatchTreeConstruction:         durationpb.New(s.MatchTreeConstruction),
+		MatchTreeSearch:               durationpb.New(s.MatchTreeSearch),
+		RegexpsConsidered:             int64(s.RegexpsConsidered),
+		FlushReason:                   s.FlushReason.ToProto(),
 	}
 }
 
@@ -429,11 +435,6 @@ func RepositoryFromProto(p *webserverv1.Repository) Repository {
 		subRepoMap[name] = &r
 	}
 
-	fileTombstones := make(map[string]struct{}, len(p.GetFileTombstones()))
-	for _, file := range p.GetFileTombstones() {
-		fileTombstones[file] = struct{}{}
-	}
-
 	return Repository{
 		TenantID:             int(p.GetTenantId()),
 		ID:                   p.GetId(),
@@ -452,7 +453,6 @@ func RepositoryFromProto(p *webserverv1.Repository) Repository {
 		HasSymbols:           p.GetHasSymbols(),
 		Tombstone:            p.GetTombstone(),
 		LatestCommitDate:     p.GetLatestCommitDate().AsTime(),
-		FileTombstones:       fileTombstones,
 		Metadata:             p.GetMetadata(),
 	}
 }
@@ -470,11 +470,6 @@ func (r *Repository) ToProto() *webserverv1.Repository {
 	subRepoMap := make(map[string]*webserverv1.Repository, len(r.SubRepoMap))
 	for name, repo := range r.SubRepoMap {
 		subRepoMap[name] = repo.ToProto()
-	}
-
-	fileTombstones := make([]string, 0, len(r.FileTombstones))
-	for file := range r.FileTombstones {
-		fileTombstones = append(fileTombstones, file)
 	}
 
 	return &webserverv1.Repository{
@@ -495,7 +490,6 @@ func (r *Repository) ToProto() *webserverv1.Repository {
 		HasSymbols:           r.HasSymbols,
 		Tombstone:            r.Tombstone,
 		LatestCommitDate:     timestamppb.New(r.LatestCommitDate),
-		FileTombstones:       fileTombstones,
 		Metadata:             r.Metadata,
 	}
 }
@@ -547,6 +541,7 @@ func RepoStatsFromProto(p *webserverv1.RepoStats) RepoStats {
 		Documents:                  int(p.GetDocuments()),
 		IndexBytes:                 p.GetIndexBytes(),
 		ContentBytes:               p.GetContentBytes(),
+		FileContentBytes:           p.GetFileContentBytes(),
 		NewLinesCount:              p.GetNewLinesCount(),
 		DefaultBranchNewLinesCount: p.GetDefaultBranchNewLinesCount(),
 		OtherBranchesNewLinesCount: p.GetOtherBranchesNewLinesCount(),
@@ -560,6 +555,7 @@ func (s *RepoStats) ToProto() *webserverv1.RepoStats {
 		Documents:                  int64(s.Documents),
 		IndexBytes:                 s.IndexBytes,
 		ContentBytes:               s.ContentBytes,
+		FileContentBytes:           s.FileContentBytes,
 		NewLinesCount:              s.NewLinesCount,
 		DefaultBranchNewLinesCount: s.DefaultBranchNewLinesCount,
 		OtherBranchesNewLinesCount: s.OtherBranchesNewLinesCount,
@@ -699,13 +695,14 @@ func SearchOptionsFromProto(p *webserverv1.SearchOptions) *SearchOptions {
 		ShardRepoMaxMatchCount: int(p.GetShardRepoMaxMatchCount()),
 		MaxWallTime:            p.GetMaxWallTime().AsDuration(),
 		FlushWallTime:          p.GetFlushWallTime().AsDuration(),
+		SchedulingClass:        SchedulingClass(p.GetSchedulingClass()),
 		MaxDocDisplayCount:     int(p.GetMaxDocDisplayCount()),
 		MaxMatchDisplayCount:   int(p.GetMaxMatchDisplayCount()),
 		NumContextLines:        int(p.GetNumContextLines()),
 		ChunkMatches:           p.GetChunkMatches(),
-		Trace:                  p.GetTrace(),
 		DebugScore:             p.GetDebugScore(),
 		UseBM25Scoring:         p.GetUseBm25Scoring(),
+		BM25AverageFileLength:  p.GetBm25AverageFileLength(),
 	}
 }
 
@@ -722,12 +719,13 @@ func (s *SearchOptions) ToProto() *webserverv1.SearchOptions {
 		ShardRepoMaxMatchCount: int64(s.ShardRepoMaxMatchCount),
 		MaxWallTime:            durationpb.New(s.MaxWallTime),
 		FlushWallTime:          durationpb.New(s.FlushWallTime),
+		SchedulingClass:        webserverv1.SearchOptions_SchedulingClass(s.SchedulingClass),
 		MaxDocDisplayCount:     int64(s.MaxDocDisplayCount),
 		MaxMatchDisplayCount:   int64(s.MaxMatchDisplayCount),
 		NumContextLines:        int64(s.NumContextLines),
 		ChunkMatches:           s.ChunkMatches,
-		Trace:                  s.Trace,
 		DebugScore:             s.DebugScore,
 		UseBm25Scoring:         s.UseBM25Scoring,
+		Bm25AverageFileLength:  s.BM25AverageFileLength,
 	}
 }

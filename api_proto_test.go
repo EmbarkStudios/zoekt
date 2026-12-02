@@ -179,7 +179,9 @@ func TestProtoRoundtrip(t *testing.T) {
 		f := func(f1 *Repository) bool {
 			p1 := f1.ToProto()
 			f2 := RepositoryFromProto(p1)
-			if diff := cmp.Diff(f1, &f2, cmpopts.IgnoreUnexported(Repository{})); diff != "" {
+			// SkippedFiles is per-shard index metadata and not part of the
+			// Repository protobuf.
+			if diff := cmp.Diff(f1, &f2, cmpopts.IgnoreUnexported(Repository{}), cmpopts.IgnoreFields(Repository{}, "SkippedFiles")); diff != "" {
 				fmt.Printf("got diff: %s", diff)
 				return false
 			}
@@ -233,11 +235,10 @@ func TestProtoRoundtrip(t *testing.T) {
 				}},
 				SubRepoMap: map[string]*Repository{
 					"test": {
-						ID:             2,
-						Name:           "subrepo",
-						Branches:       []RepositoryBranch{},
-						SubRepoMap:     map[string]*Repository{},
-						FileTombstones: map[string]struct{}{},
+						ID:         2,
+						Name:       "subrepo",
+						Branches:   []RepositoryBranch{},
+						SubRepoMap: map[string]*Repository{},
 					},
 				},
 				CommitURLTemplate:    "committemplate",
@@ -252,9 +253,6 @@ func TestProtoRoundtrip(t *testing.T) {
 				HasSymbols:       true,
 				Tombstone:        false,
 				LatestCommitDate: time.Now(),
-				FileTombstones: map[string]struct{}{
-					"test1": {},
-				},
 			},
 			IndexMetadata: IndexMetadata{
 				IndexFormatVersion:    32,
@@ -274,6 +272,7 @@ func TestProtoRoundtrip(t *testing.T) {
 				Documents:                  5,
 				IndexBytes:                 6,
 				ContentBytes:               7,
+				FileContentBytes:           11,
 				NewLinesCount:              8,
 				DefaultBranchNewLinesCount: 9,
 				OtherBranchesNewLinesCount: 10,
@@ -334,9 +333,6 @@ func TestProtoRoundtrip(t *testing.T) {
 
 	t.Run("SearchOptions", func(t *testing.T) {
 		f := func(f1 *SearchOptions) bool {
-			if f1 != nil {
-				f1.SpanContext = nil
-			}
 			p1 := f1.ToProto()
 			f2 := SearchOptionsFromProto(p1)
 			if diff := cmp.Diff(f1, f2); diff != "" {
@@ -349,6 +345,52 @@ func TestProtoRoundtrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// A symbol's name is a slice of the file's content, which need not be valid
+// UTF-8. It must not make the whole result fail to marshal.
+func TestSymbolInvalidUTF8ToProto(t *testing.T) {
+	sym := &Symbol{Sym: "gr\xf6\xdfe", Kind: "variable", Parent: "\xff", ParentKind: "class"}
+	fm := &FileMatch{
+		FileName: "f.c",
+		LineMatches: []LineMatch{{
+			LineFragments: []LineFragmentMatch{{SymbolInfo: sym}},
+		}},
+		ChunkMatches: []ChunkMatch{{
+			Ranges:     []Range{{}},
+			SymbolInfo: []*Symbol{sym},
+		}},
+	}
+	b, err := proto.Marshal(fm.ToProto())
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var p webserverv1.FileMatch
+	if err := proto.Unmarshal(b, &p); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if got, want := p.GetChunkMatches()[0].GetSymbolInfo()[0].GetSym(), "gr\uFFFDe"; got != want {
+		t.Errorf("sym = %q, want %q", got, want)
+	}
+}
+
+func TestSearchOptionsSchedulingClassProto(t *testing.T) {
+	if got := SearchOptionsFromProto(&webserverv1.SearchOptions{}).SchedulingClass; got != SchedulingClassInteractive {
+		t.Fatalf("omitted scheduling class = %d, want interactive", got)
+	}
+
+	want := &SearchOptions{SchedulingClass: SchedulingClassBatch}
+	wire, err := proto.Marshal(want.ToProto())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded webserverv1.SearchOptions
+	if err := proto.Unmarshal(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if got := SearchOptionsFromProto(&decoded); !cmp.Equal(want, got) {
+		t.Fatalf("round trip mismatch (-want +got):\n%s", cmp.Diff(want, got))
+	}
 }
 
 func (*IndexMetadata) Generate(r *rand.Rand, _ int) reflect.Value {
@@ -385,7 +427,6 @@ func (*Repository) Generate(rng *rand.Rand, _ int) reflect.Value {
 		HasSymbols:           gen(r.HasSymbols, rng),
 		Tombstone:            gen(r.Tombstone, rng),
 		LatestCommitDate:     latestCommitDate,
-		FileTombstones:       gen(r.FileTombstones, rng),
 	}
 	return reflect.ValueOf(v)
 }
@@ -495,6 +536,7 @@ func Fuzz_RepoList_ProtoRoundTrip(f *testing.F) {
 
 		opts := []cmp.Option{
 			cmpopts.IgnoreUnexported(Repository{}),
+			cmpopts.IgnoreFields(Repository{}, "SkippedFiles"), // not part of the protobuf
 			cmpopts.EquateEmpty(),
 		}
 

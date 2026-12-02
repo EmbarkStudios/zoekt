@@ -1,13 +1,16 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -16,6 +19,93 @@ import (
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
 )
+
+func TestCleanupScheduler(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		work     time.Duration
+		cooldown time.Duration
+	}{
+		{"minimum", 3 * time.Second, time.Minute},
+		{"proportional", 6 * time.Second, 66 * time.Second},
+		{"slow cleanup", 19 * time.Second, 209 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var mu indexMutex
+				var schedule cleanupScheduler
+				runs := 0
+				work := func() { runs++; time.Sleep(tc.work) }
+				schedule.run(&mu, work)
+				if runs != 1 {
+					t.Fatal("first cleanup did not run")
+				}
+				schedule.run(&mu, work)
+				time.Sleep(tc.cooldown - time.Nanosecond)
+				schedule.run(&mu, work)
+				if runs != 1 {
+					t.Fatal("cleanup ran before its cooldown ended")
+				}
+				time.Sleep(time.Nanosecond)
+				schedule.run(&mu, work)
+				if runs != 2 {
+					t.Fatal("cleanup did not run at its deadline")
+				}
+			})
+		})
+	}
+}
+
+func TestCleanupSchedulerBusyLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu indexMutex
+		var schedule cleanupScheduler
+		runs := 0
+		work := func() { runs++ }
+
+		// A long index job holds the lock until released.
+		release := make(chan struct{})
+		go mu.With("long", 1, func() { <-release })
+		synctest.Wait()
+
+		schedule.run(&mu, work)
+		if runs != 0 {
+			t.Fatal("cleanup ran while an index job held the lock")
+		}
+		if !mu.With("new", 2, func() {}) {
+			t.Fatal("index job did not run after cleanup found the lock busy")
+		}
+
+		time.Sleep(cleanupMaxDelay - time.Nanosecond)
+		schedule.run(&mu, work)
+		if runs != 0 {
+			t.Fatal("cleanup ran while an index job held the lock")
+		}
+
+		// Once overdue, cleanup waits for the lock instead of skipping again.
+		// A goroutine blocked on a mutex is not durably blocked, so yield
+		// instead of synctest.Wait.
+		time.Sleep(time.Nanosecond)
+		done := make(chan struct{})
+		go func() {
+			schedule.run(&mu, work)
+			close(done)
+		}()
+		for range 100 {
+			runtime.Gosched()
+		}
+		select {
+		case <-done:
+			t.Fatal("overdue cleanup did not wait for the lock")
+		default:
+		}
+		close(release)
+		<-done
+		if runs != 1 {
+			t.Fatal("overdue cleanup did not run once the lock was free")
+		}
+	})
+}
 
 func TestCleanup(t *testing.T) {
 	mk := func(name string, n int, mtime time.Time) shard {
@@ -138,7 +228,7 @@ func TestCleanup(t *testing.T) {
 			for _, name := range tt.repos {
 				repoIDs = append(repoIDs, fakeID(name))
 			}
-			cleanup(dir, repoIDs, now, false)
+			cleanup(dir, repoIDs, now, false, &phaseTimings{})
 
 			if d := cmp.Diff(tt.wantIndex, glob(filepath.Join(dir, "*.zoekt"))); d != "" {
 				t.Errorf("unexpected index (-want, +got):\n%s", d)
@@ -196,8 +286,8 @@ func globBase(pattern string) []string {
 	return paths
 }
 
-func TestRemoveIncompleteShards(t *testing.T) {
-	shards, incomplete := []string{
+func TestRemoveStaleShardFiles(t *testing.T) {
+	shards, stale := []string{
 		"test.zoekt",
 		"foo.zoekt",
 		"bar.zoekt",
@@ -206,18 +296,19 @@ func TestRemoveIncompleteShards(t *testing.T) {
 		"incomplete.zoekt123",
 		"crash.zoekt567",
 		"metacrash.zoekt789.meta",
+		"orphan.zoekt.meta",
 	}
 	sort.Strings(shards)
 
 	dir := t.TempDir()
 
-	for _, shard := range append(shards, incomplete...) {
+	for _, shard := range append(shards, stale...) {
 		_, err := os.Create(filepath.Join(dir, shard))
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	removeIncompleteShards(dir)
+	removeStaleShardFiles(dir)
 
 	left, _ := filepath.Glob(filepath.Join(dir, "*"))
 	sort.Strings(left)
@@ -227,6 +318,31 @@ func TestRemoveIncompleteShards(t *testing.T) {
 
 	if !reflect.DeepEqual(shards, left) {
 		t.Errorf("\ngot shards: %v\nwant: %v\n", left, shards)
+	}
+}
+
+func TestCleanupRemovesOrphanMetadata(t *testing.T) {
+	dir := t.TempDir()
+	trashDir := filepath.Join(dir, ".trash")
+	if err := os.Mkdir(trashDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{
+		filepath.Join(dir, "orphan.zoekt.meta"),
+		filepath.Join(trashDir, "trashed-orphan.zoekt.meta"),
+	}
+	for _, path := range paths {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cleanup(dir, nil, time.Now(), false, &phaseTimings{})
+
+	for _, path := range paths {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("orphan metadata still exists at %s", path)
+		}
 	}
 }
 
@@ -271,6 +387,69 @@ func TestVacuum(t *testing.T) {
 		if r.Tombstone {
 			t.Fatalf("found tombstone for %s", r.Name)
 		}
+	}
+}
+
+// TestVacuumAllTombstoned checks that vacuuming a compound shard whose repos
+// are all tombstoned deletes the shard instead of writing an empty compound
+// shard, which zoekt-webserver cannot load.
+func TestVacuumAllTombstoned(t *testing.T) {
+	tmpDir := t.TempDir()
+	fn := createCompoundShard(t, tmpDir, []uint32{1, 2})
+	for _, id := range []uint32{1, 2} {
+		if err := index.SetTombstone(fn, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := mergeHelper(t, fn); err == nil {
+		t.Fatal("index.Merge should refuse to write a compound shard without repos")
+	}
+
+	mockMerger = func() error { return mergeHelper(t, fn) }
+	got, err := removeTombstones(fn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("wanted 2 tombstones, got %d", len(got))
+	}
+
+	shards, err := filepath.Glob(tmpDir + "/compound-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shards) != 0 {
+		t.Fatalf("expected no compound shards, got %v", shards)
+	}
+}
+
+// TestVacuumMergeFailureKeepsShard checks that a failed vacuum merge, for
+// example when the disk is full or zoekt-merge-index is OOM killed, leaves the
+// compound shard and its live repositories in place.
+func TestVacuumMergeFailureKeepsShard(t *testing.T) {
+	dir := t.TempDir()
+	fn := createCompoundShard(t, dir, []uint32{1, 2, 3, 4})
+	if err := index.SetTombstone(fn, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	mockMerger = func() error { return errors.New("write compound shard: no space left on device") }
+	t.Cleanup(func() { mockMerger = nil })
+
+	s := &Server{IndexDir: dir}
+	s.vacuum()
+
+	repos, _, err := index.ReadMetadataPathAlive(fn)
+	if err != nil {
+		t.Fatalf("compound shard is gone after a failed merge: %v", err)
+	}
+	var names []string
+	for _, r := range repos {
+		names = append(names, r.Name)
+	}
+	if want := []string{"repo1", "repo3", "repo4"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("got live repos %v, want %v", names, want)
 	}
 }
 
@@ -412,7 +591,7 @@ func TestCleanupCompoundShards(t *testing.T) {
 	// want indexed
 	repos := []uint32{1, 2, 3, 4, 5}
 
-	cleanup(dir, repos, now, true)
+	cleanup(dir, repos, now, true, &phaseTimings{})
 
 	index := getShards(dir)
 	trash := getShards(filepath.Join(dir, ".trash"))
@@ -525,4 +704,28 @@ func mergeHelper(t *testing.T, fn string) error {
 
 	_, _, err = index.Merge(filepath.Dir(fn), indexFile)
 	return err
+}
+
+// An unassigned repository can be in a compound shard and in a simple shard,
+// for example if its builder was killed after publishing the simple shard but
+// before tombstoning the compound copy. Cleanup must tombstone the compound
+// copy instead of deleting the compound shard with all its other repositories.
+func TestCleanupUnassignedRepoInCompoundAndSimpleShard(t *testing.T) {
+	dir := t.TempDir()
+	cs := createCompoundShard(t, dir, []uint32{1, 2})
+	createTestShard(t, "repo1", 1, filepath.Join(dir, "repo1_v16.00000.zoekt"))
+
+	// repo1 is no longer assigned to this replica, repo2 still is.
+	cleanup(dir, []uint32{2}, time.Now(), true, &phaseTimings{})
+
+	repos, _, err := index.ReadMetadataPathAlive(cs)
+	if err != nil {
+		t.Fatalf("compound shard with assigned repo2 is gone: %v", err)
+	}
+	if len(repos) != 1 || repos[0].ID != 2 {
+		t.Fatalf("want only repo2 alive in compound shard, got %+v", repos)
+	}
+	if _, ok := getShards(filepath.Join(dir, ".trash"))[1]; !ok {
+		t.Fatal("want simple shard of repo1 in trash")
+	}
 }

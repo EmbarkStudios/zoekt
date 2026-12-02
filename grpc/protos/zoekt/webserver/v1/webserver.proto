@@ -44,7 +44,8 @@ message StreamSearchResponse {
 }
 
 message SearchOptions {
-  reserved 11, 12;
+  reserved 11, 12, 13;
+  reserved "trace";
 
   // Return an upper-bound estimate of eligible documents in
   // stats.ShardFilesConsidered.
@@ -76,6 +77,18 @@ message SearchOptions {
   // be sent and then the behaviour will revert to the normal streaming.
   google.protobuf.Duration flush_wall_time = 7;
 
+  enum SchedulingClass {
+    // Default class for latency-sensitive searches. Interactive requests that
+    // run for long enough are demoted to the batch queue as a safety backstop.
+    SCHEDULING_CLASS_INTERACTIVE_UNSPECIFIED = 0;
+    // Class for bulk searches that should be admitted directly to the batch
+    // queue without consuming interactive capacity.
+    SCHEDULING_CLASS_BATCH = 1;
+  }
+
+  // Scheduler queue used to admit this request.
+  SchedulingClass scheduling_class = 17;
+
   // Truncates the number of documents (i.e. files) after collating and
   // sorting the results.
   int64 max_doc_display_count = 8;
@@ -93,10 +106,6 @@ message SearchOptions {
   // EXPERIMENTAL: the behavior of this flag may be changed in future versions.
   bool chunk_matches = 10;
 
-  // Trace turns on opentracing for this request if true and if the Jaeger address was provided as
-  // a command-line flag
-  bool trace = 13;
-
   // If set, the search results will contain debug information for scoring.
   bool debug_score = 14;
 
@@ -104,6 +113,13 @@ message SearchOptions {
   // Currently, this treats each match in a file as a term and computes an approximation to BM25.
   // When enabled, all other scoring signals are ignored, including document ranks.
   bool use_bm25_scoring = 15;
+
+  // EXPERIMENTAL. If greater than zero and use_bm25_scoring is set, BM25 uses
+  // this average file length in bytes instead of the average of the shard
+  // that holds the file. Set this to give a file the same score for every
+  // shard layout, for example to sum(file_content_bytes) / sum(documents) of
+  // RepoStats over the shards being searched.
+  double bm25_average_file_length = 18;
 }
 
 message ListRequest {
@@ -210,9 +226,8 @@ message Repository {
   // before this field was added.
   google.protobuf.Timestamp latest_commit_date = 16;
 
-  // file_tombstones is a set of file paths that should be ignored across all branches
-  // in this shard.
-  repeated string file_tombstones = 17;
+  reserved 17;
+  reserved "file_tombstones";
 
   // tenant_id is the tenant ID of the repository.
   int64 tenant_id = 18;
@@ -261,6 +276,11 @@ message RepoStats {
 
   // content_bytes is the amount of RAM used for raw content.
   int64 content_bytes = 5;
+
+  // file_content_bytes is the total length of the documents' contents. Unlike
+  // content_bytes it does not include file names. It is the file length that
+  // BM25 scoring uses, see SearchOptions.bm25_average_file_length.
+  int64 file_content_bytes = 9;
 
   // Sourcegraph specific stats below. These are not as efficient to calculate
   // as the above statistics. We experimentally measured about a 10% slower
@@ -312,8 +332,8 @@ message Stats {
   // Files for which we loaded file content to verify substring matches
   int64 files_loaded = 8;
 
-  // Candidate files whose contents weren't examined because we
-  // gathered enough matches.
+  // Candidate files whose contents weren't examined because a search limit
+  // was reached or the search context was canceled.
   int64 files_skipped = 9;
 
   // Shards that we scanned to find matches.
@@ -351,6 +371,11 @@ message Stats {
 
   // NgramLookups is the number of times we accessed an ngram in the index.
   int64 ngram_lookups = 18;
+
+  // Portion of files_skipped caused by a context cancellation observed while
+  // searching a shard. This includes cancellations caused by deadlines and
+  // internal search limits.
+  int64 files_skipped_due_to_cancellation = 21;
 }
 
 enum FlushReason {

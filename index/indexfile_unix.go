@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux || darwin || freebsd
+//go:build linux || darwin || freebsd || netbsd || openbsd || illumos
 
 package index
 
 import (
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"os"
 
@@ -32,8 +32,8 @@ type mmapedIndexFile struct {
 }
 
 func (f *mmapedIndexFile) Read(off, sz uint32) ([]byte, error) {
-	if off > off+sz || off+sz > uint32(len(f.data)) {
-		return nil, fmt.Errorf("out of bounds: %d, len %d, name %s", off+sz, len(f.data), f.name)
+	if off > off+sz || off+sz > f.size {
+		return nil, fmt.Errorf("out of bounds: %d, len %d, name %s", off+sz, f.size, f.name)
 	}
 	return f.data[off : off+sz], nil
 }
@@ -48,7 +48,7 @@ func (f *mmapedIndexFile) Size() (uint32, error) {
 
 func (f *mmapedIndexFile) Close() {
 	if err := unix.Munmap(f.data); err != nil {
-		log.Printf("WARN failed to Munmap %s: %v", f.name, err)
+		slog.Warn("failed to munmap index file", "path", f.name, "error", err)
 	}
 }
 

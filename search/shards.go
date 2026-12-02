@@ -17,7 +17,7 @@ package search
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"os"
 	"runtime"
@@ -35,12 +35,17 @@ import (
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
+	"github.com/sourcegraph/zoekt/internal/logging"
 	"github.com/sourcegraph/zoekt/internal/tenant/systemtenant"
 	"github.com/sourcegraph/zoekt/internal/trace"
 	"github.com/sourcegraph/zoekt/query"
 )
 
 var (
+	shardRecoveryLogger = sync.OnceValue(func() *slog.Logger {
+		return logging.Scoped(slog.Default(), "searchShards")
+	})
+
 	metricShardsLoaded = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "zoekt_shards_loaded",
 		Help: "The number of shards currently loaded",
@@ -103,7 +108,11 @@ var (
 	})
 	metricSearchFilesSkippedTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "zoekt_search_files_skipped_total",
-		Help: "Total candidate files whose contents weren't examined because we gathered enough matches",
+		Help: "Total candidate files whose contents weren't examined because a search limit was reached or the search context was canceled",
+	})
+	metricSearchFilesSkippedDueToCancellationTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "zoekt_search_files_skipped_due_to_cancellation_total",
+		Help: "Total files skipped because a context cancellation was observed while searching a shard",
 	})
 	metricSearchShardsSkippedTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "zoekt_search_shards_skipped_total",
@@ -205,6 +214,14 @@ type shardedSearcher struct {
 	// pressure.
 	sched scheduler
 
+	// healthCheck admits searches marked with WithHealthCheck, one at a time,
+	// instead of sched.
+	healthCheck *semaphore.Weighted
+
+	// queueWait bounds how long a search waits for the scheduler before it is
+	// rejected with zoekt.ErrOverloaded. Zero means only MaxWallTime bounds it.
+	queueWait time.Duration
+
 	mu     sync.Mutex // protects writes to shards
 	shards map[string]*rankedShard
 
@@ -214,16 +231,78 @@ type shardedSearcher struct {
 
 func newShardedSearcher(n int64) *shardedSearcher {
 	ss := &shardedSearcher{
-		shards: make(map[string]*rankedShard),
-		sched:  newScheduler(n),
+		shards:      make(map[string]*rankedShard),
+		sched:       newScheduler(n),
+		healthCheck: semaphore.NewWeighted(1),
+		queueWait:   schedQueueWait,
 	}
 	return ss
+}
+
+type healthCheckKey struct{}
+
+// WithHealthCheck marks ctx as belonging to a health check. Search and
+// StreamSearch calls made with the returned context skip the search scheduler,
+// so they answer even when every search slot is taken. They still search the
+// loaded shards, but only one runs at a time. Only use it for cheap queries,
+// like the one zoekt-webserver's /healthz runs.
+func WithHealthCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, healthCheckKey{}, true)
+}
+
+// acquire admits a search to the scheduler, rejecting it with
+// zoekt.ErrOverloaded if it is not admitted in time, see
+// withAdmissionDeadline. Health checks bypass the scheduler and are never
+// shed, see WithHealthCheck.
+func (ss *shardedSearcher) acquire(ctx context.Context, opts *zoekt.SearchOptions) (*process, error) {
+	if ctx.Value(healthCheckKey{}) == nil {
+		ctx, cancel := withAdmissionDeadline(ctx, ss.queueWait)
+		defer cancel()
+		return ss.sched.Acquire(ctx, schedulingClass(opts))
+	}
+	if err := ss.healthCheck.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return &process{releaseFunc: func() { ss.healthCheck.Release(1) }}, nil
+}
+
+// IndexFileOpener constructs an index file and takes ownership of f. A
+// directory searcher may call the opener concurrently for different shards.
+type IndexFileOpener func(f *os.File) (index.IndexFile, error)
+
+// DirectorySearcherOptions configures how a directory searcher loads shards.
+type DirectorySearcherOptions struct {
+	// IndexFileOpener defaults to index.NewIndexFile.
+	IndexFileOpener IndexFileOpener
+}
+
+func (o DirectorySearcherOptions) indexFileOpener() IndexFileOpener {
+	if o.IndexFileOpener != nil {
+		return o.IndexFileOpener
+	}
+	return index.NewIndexFile
 }
 
 // NewDirectorySearcher returns a searcher instance that loads all
 // shards corresponding to a glob into memory.
 func NewDirectorySearcher(dir string) (zoekt.Streamer, error) {
-	return newDirectorySearcher(dir, true)
+	return NewDirectorySearcherWithOptions(dir, DirectorySearcherOptions{})
+}
+
+// NewDirectorySearcherWithOptions is like NewDirectorySearcher, with control
+// over how shard files are opened.
+func NewDirectorySearcherWithOptions(
+	dir string,
+	opts DirectorySearcherOptions,
+) (zoekt.Streamer, error) {
+	return newDirectorySearcher(dir, true, opts)
+}
+
+// ReadySearcher is a Streamer that reports whether its initial load is
+// complete.
+type ReadySearcher interface {
+	zoekt.Streamer
+	Ready() bool
 }
 
 // NewDirectorySearcherFast is like NewDirectorySearcher, but does not block
@@ -232,14 +311,28 @@ func NewDirectorySearcher(dir string) (zoekt.Streamer, error) {
 // This exists since in the case of zoekt-webserver we are happy with having
 // partial availability since that is better than no availability on large
 // instances.
-func NewDirectorySearcherFast(dir string) (zoekt.Streamer, error) {
-	return newDirectorySearcher(dir, false)
+func NewDirectorySearcherFast(dir string) (ReadySearcher, error) {
+	return NewDirectorySearcherFastWithOptions(dir, DirectorySearcherOptions{})
 }
 
-func newDirectorySearcher(dir string, waitUntilReady bool) (zoekt.Streamer, error) {
+// NewDirectorySearcherFastWithOptions is like NewDirectorySearcherFast, with
+// control over how shard files are opened.
+func NewDirectorySearcherFastWithOptions(
+	dir string,
+	opts DirectorySearcherOptions,
+) (ReadySearcher, error) {
+	return newDirectorySearcher(dir, false, opts)
+}
+
+func newDirectorySearcher(
+	dir string,
+	waitUntilReady bool,
+	opts DirectorySearcherOptions,
+) (ReadySearcher, error) {
 	ss := newShardedSearcher(int64(runtime.GOMAXPROCS(0)))
 	tl := &loader{
-		ss: ss,
+		ss:              ss,
+		indexFileOpener: opts.indexFileOpener(),
 	}
 	dw, err := newDirectoryWatcher(dir, tl)
 	if err != nil {
@@ -257,7 +350,29 @@ func newDirectorySearcher(dir string, waitUntilReady bool) (zoekt.Streamer, erro
 		directoryWatcher: dw,
 	}
 
-	return &typeRepoSearcher{Streamer: ds}, nil
+	return &readySearcher{
+		Streamer: &typeRepoSearcher{Streamer: ds},
+		ready:    ss,
+	}, nil
+}
+
+type readySearcher struct {
+	zoekt.Streamer
+	ready *shardedSearcher
+}
+
+func (s *readySearcher) Ready() bool {
+	return s.ready.Ready()
+}
+
+// SearchWithExactCount forwards zoekt.CountedSearcher, which embedding the
+// Streamer interface does not promote.
+func (s *readySearcher) SearchWithExactCount(ctx, countCtx context.Context, q query.Q, opts *zoekt.SearchOptions) (*zoekt.SearchResult, *zoekt.ExactSearchCounts, error) {
+	counted, ok := s.Streamer.(zoekt.CountedSearcher)
+	if !ok {
+		return nil, nil, zoekt.ErrExactCountUnsupported
+	}
+	return counted.SearchWithExactCount(ctx, countCtx, q, opts)
 }
 
 // NewShardSearcher returns a searcher over a fixed set of shard files. Unlike
@@ -272,7 +387,7 @@ func NewShardSearcher(paths []string) (zoekt.Streamer, error) {
 		if _, ok := shards[path]; ok {
 			continue
 		}
-		shard, err := loadShard(path)
+		shard, err := loadShard(path, index.NewIndexFile)
 		if err != nil {
 			for _, loaded := range shards {
 				loaded.Close()
@@ -349,7 +464,8 @@ func (s *directorySearcher) Close() {
 }
 
 type loader struct {
-	ss *shardedSearcher
+	ss              *shardedSearcher
+	indexFileOpener IndexFileOpener
 }
 
 func (tl *loader) load(keys ...string) {
@@ -378,13 +494,13 @@ func (tl *loader) load(keys ...string) {
 		tl.ss.replace(chunk)
 	}
 
-	log.Printf("[INFO] loading %d shard(s): %s", len(keys), humanTruncateList(keys, 5))
+	slog.Info("loading shards", "count", len(keys), "shards", humanTruncateList(keys, 5))
 
 	lastProgress := time.Now()
 	for i, key := range keys {
 		// If taking a while to start-up occasionally give a progress message
 		if time.Since(lastProgress) > 5*time.Second {
-			log.Printf("[INFO] still need to load %d shards...", len(keys)-i)
+			slog.Info("still loading shards", "count", len(keys)-i)
 			lastProgress = time.Now()
 
 			publishLoaded()
@@ -397,10 +513,10 @@ func (tl *loader) load(keys ...string) {
 			defer sem.Release(1)
 			defer wg.Done()
 
-			shard, err := loadShard(key)
+			shard, err := loadShard(key, tl.indexFileOpener)
 			if err != nil {
 				metricShardsLoadFailedTotal.Inc()
-				log.Printf("[ERROR] reloading: %s, err %v ", key, err)
+				slog.Error("failed to reload shard", "shard", key, "error", err)
 				return
 			}
 			metricShardsLoadedTotal.Inc()
@@ -438,6 +554,224 @@ func (ss *shardedSearcher) Close() {
 	ss.mu.Unlock()
 
 	ss.replace(shards)
+}
+
+const (
+	// Wait until direct misses have paid for building a membership filter.
+	branchesReposMinimumMissProbes uint64 = 16 << 10
+
+	// An adaptive selector near the end of shard selection cannot repay its
+	// setup cost.
+	branchesReposMinimumRemainingShards = 16
+
+	// The fixed 16 KiB filter avoids allocating a union for each query. Two
+	// hashes keep false positives low for the miss-heavy searches that reach the
+	// adaptive path.
+	branchesReposBloomWords = 2048
+	branchesReposBloomBits  = branchesReposBloomWords * 64
+	branchesReposBloomMask  = branchesReposBloomBits - 1
+
+	// Keep at least four filter bits per requested ID, so most direct misses
+	// can be rejected before scanning the branch bitmaps.
+	branchesReposBloomMaxCardinality = branchesReposBloomBits / 4
+)
+
+type branchesReposBloom struct {
+	bits [branchesReposBloomWords]uint64
+}
+
+var branchesReposBlooms = sync.Pool{
+	New: func() any { return new(branchesReposBloom) },
+}
+
+type branchesReposSelector struct {
+	branches    []query.BranchRepos
+	cardinality uint64
+	preferred   int
+
+	missProbes uint64
+
+	// settled is set once filtering has been enabled or ruled out for the
+	// remaining shards.
+	settled bool
+}
+
+func newBranchesReposSelector(branches []query.BranchRepos, cardinality uint64) *branchesReposSelector {
+	return &branchesReposSelector{
+		branches:    branches,
+		cardinality: cardinality,
+		settled:     !branchesReposCanBuildBloom(cardinality),
+	}
+}
+
+func branchesReposBloomHash(id uint32) uint32 {
+	id ^= id >> 16
+	id *= 0x7feb352d
+	id ^= id >> 15
+	id *= 0x846ca68b
+	return id ^ id>>16
+}
+
+func (b *branchesReposBloom) add(id uint32) {
+	first := branchesReposBloomHash(id)
+	second := branchesReposBloomHash(id ^ 0x9e3779b9)
+	b.bits[(first&branchesReposBloomMask)>>6] |= uint64(1) << (first & 63)
+	b.bits[(second&branchesReposBloomMask)>>6] |= uint64(1) << (second & 63)
+}
+
+func (b *branchesReposBloom) mayContain(id uint32) bool {
+	first := branchesReposBloomHash(id)
+	second := branchesReposBloomHash(id ^ 0x9e3779b9)
+	return b.bits[(first&branchesReposBloomMask)>>6]&(uint64(1)<<(first&63)) != 0 &&
+		b.bits[(second&branchesReposBloomMask)>>6]&(uint64(1)<<(second&63)) != 0
+}
+
+func (b *branchesReposBloom) build(branches []query.BranchRepos) {
+	for _, branch := range branches {
+		branch.Repos.Iterate(func(id uint32) bool {
+			b.add(id)
+			return true
+		})
+	}
+}
+
+func (s *branchesReposSelector) maybeBuildBloom(remaining []*rankedShard) *branchesReposBloom {
+	if s.settled || s.missProbes < branchesReposMinimumMissProbes {
+		return nil
+	}
+	if len(remaining) < branchesReposMinimumRemainingShards {
+		s.settled = true
+		return nil
+	}
+
+	// An unlisted shard skips membership checks during selection. Keep the
+	// uncertain remainder on the direct path rather than building a filter.
+	remainingRepoShards := 0
+	for _, shard := range remaining {
+		if shard.repos == nil {
+			s.settled = true
+			return nil
+		}
+		if len(shard.repos) > 0 {
+			remainingRepoShards++
+		}
+	}
+	if remainingRepoShards < branchesReposMinimumRemainingShards {
+		s.settled = true
+		return nil
+	}
+
+	// Building the filter visits each requested repository ID once. Count one
+	// repository per remaining shard, deliberately underestimating compound
+	// shards so uncertain scans stay on the direct path.
+	futureProbes := uint64(remainingRepoShards) * uint64(len(s.branches))
+	if futureProbes <= s.cardinality {
+		s.settled = true
+		return nil
+	}
+
+	bloom := branchesReposBlooms.Get().(*branchesReposBloom)
+	bloom.build(s.branches)
+	s.settled = true
+	return bloom
+}
+
+// branchesReposCanBuildBloom reports whether the fixed filter retains at least
+// four bits per requested repository ID.
+func branchesReposCanBuildBloom(cardinality uint64) bool {
+	return cardinality <= branchesReposBloomMaxCardinality
+}
+
+// selectBranchesRepos allocates the fixed filter only after observed misses
+// justify it.
+func selectBranchesRepos(shards []*rankedShard, branches []query.BranchRepos, cardinality uint64, setSize int) ([]*rankedShard, bool) {
+	selector := newBranchesReposSelector(branches, cardinality)
+	var bloom *branchesReposBloom
+	filtered := make([]*rankedShard, 0, setSize)
+	filteredAll := true
+	for shardIndex, shard := range shards {
+		if shard.repos == nil {
+			// repos is nil if we failed to List the shard. This shouldn't happen,
+			// but if it does we don't know what is in it and must search it without
+			// simplifying the query.
+			filtered = append(filtered, shard)
+			filteredAll = false
+			continue
+		}
+
+		any, all := false, true
+		for _, repo := range shard.repos {
+			matched := false
+			if bloom == nil || bloom.mayContain(repo.ID) {
+				matched = branches[selector.preferred].Repos.Contains(repo.ID)
+				if !matched {
+					for i, branch := range branches {
+						if i == selector.preferred {
+							continue
+						}
+						if branch.Repos.Contains(repo.ID) {
+							selector.preferred = i
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						selector.missProbes += uint64(len(branches))
+					}
+				}
+			}
+			any = any || matched
+			all = all && matched
+		}
+		if !selector.settled && selector.missProbes >= branchesReposMinimumMissProbes && bloom == nil {
+			bloom = selector.maybeBuildBloom(shards[shardIndex+1:])
+		}
+		if any {
+			filtered = append(filtered, shard)
+			filteredAll = filteredAll && all
+		}
+	}
+	if bloom != nil {
+		clear(bloom.bits[:])
+		branchesReposBlooms.Put(bloom)
+	}
+	return filtered, filteredAll
+}
+
+// selectBranchesReposDirect avoids adaptive filter bookkeeping when the fixed
+// filter would be saturated.
+func selectBranchesReposDirect(shards []*rankedShard, branches []query.BranchRepos, setSize int) ([]*rankedShard, bool) {
+	preferred := 0
+	filtered := make([]*rankedShard, 0, setSize)
+	filteredAll := true
+	for _, shard := range shards {
+		if shard.repos == nil {
+			filtered = append(filtered, shard)
+			filteredAll = false
+			continue
+		}
+
+		any, all := false, true
+		for _, repo := range shard.repos {
+			matched := branches[preferred].Repos.Contains(repo.ID)
+			if !matched {
+				for i, branch := range branches {
+					if i != preferred && branch.Repos.Contains(repo.ID) {
+						preferred = i
+						matched = true
+						break
+					}
+				}
+			}
+			any = any || matched
+			all = all && matched
+		}
+		if any {
+			filtered = append(filtered, shard)
+			filteredAll = filteredAll && all
+		}
+	}
+	return filtered, filteredAll
 }
 
 func selectRepoSet(shards []*rankedShard, q query.Q) ([]*rankedShard, query.Q) {
@@ -479,9 +813,15 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 		}
 	}
 
+	// Every repository filter narrows the shards further, since all children of
+	// an And must match. Filters that match every repository of the remaining
+	// shards are replaced in a copy of the query.
+	var simplified *query.And
 	for i, c := range and.Children {
 		var setSize int
 		var hasRepos func([]*zoekt.Repository) (bool, bool)
+		var branchesForSelector []query.BranchRepos
+		var branchesCardinality uint64
 		switch setQuery := c.(type) {
 		case *query.RepoSet:
 			setSize = len(setQuery.Set)
@@ -499,18 +839,34 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 				return setQuery.Regexp.MatchString(repo.Name)
 			})
 		case *query.BranchesRepos:
-			for _, br := range setQuery.List {
-				setSize += int(br.Repos.GetCardinality())
+			if len(setQuery.List) == 0 {
+				hasRepos = hasReposForPredicate(func(*zoekt.Repository) bool { return false })
+				break
 			}
 
-			hasRepos = hasReposForPredicate(func(repo *zoekt.Repository) bool {
-				for _, br := range setQuery.List {
-					if br.Repos.Contains(repo.ID) {
-						return true
-					}
+			var cardinality uint64
+			nonEmptyBranches := 0
+			onlyBranch := -1
+			for branch, br := range setQuery.List {
+				branchCardinality := br.Repos.GetCardinality()
+				setSize += int(branchCardinality)
+				cardinality += branchCardinality
+				if branchCardinality != 0 {
+					nonEmptyBranches++
+					onlyBranch = branch
 				}
-				return false
-			})
+			}
+
+			if nonEmptyBranches == 1 {
+				repos := setQuery.List[onlyBranch].Repos
+				hasRepos = hasReposForPredicate(func(repo *zoekt.Repository) bool {
+					return repos.Contains(repo.ID)
+				})
+				break
+			}
+
+			branchesForSelector = setQuery.List
+			branchesCardinality = cardinality
 		case *query.Meta:
 			// Meta queries filter repositories based on metadata fields.
 			// By checking this at the shard level, we can skip entire shards
@@ -537,19 +893,28 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 			setSize = len(shards)
 		}
 
-		filtered := make([]*rankedShard, 0, setSize)
-		filteredAll := true
-
-		for _, s := range shards {
-			if s.repos == nil {
-				// repos is nil if we failed to List the shard. This shouldn't
-				// happen, but if it does we don't know what is in it and must search
-				// it without simplifying the query.
-				filtered = append(filtered, s)
-				filteredAll = false
-			} else if any, all := hasRepos(s.repos); any {
-				filtered = append(filtered, s)
-				filteredAll = filteredAll && all
+		var filtered []*rankedShard
+		var filteredAll bool
+		if branchesForSelector != nil {
+			if branchesReposCanBuildBloom(branchesCardinality) {
+				filtered, filteredAll = selectBranchesRepos(shards, branchesForSelector, branchesCardinality, setSize)
+			} else {
+				filtered, filteredAll = selectBranchesReposDirect(shards, branchesForSelector, setSize)
+			}
+		} else {
+			filtered = make([]*rankedShard, 0, setSize)
+			filteredAll = true
+			for _, s := range shards {
+				if s.repos == nil {
+					// repos is nil if we failed to List the shard. This shouldn't
+					// happen, but if it does we don't know what is in it and must search
+					// it without simplifying the query.
+					filtered = append(filtered, s)
+					filteredAll = false
+				} else if any, all := hasRepos(s.repos); any {
+					filtered = append(filtered, s)
+					filteredAll = filteredAll && all
+				}
 			}
 		}
 
@@ -558,16 +923,13 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 		if len(filtered) == 0 {
 			return filtered, and
 		}
+		shards = filtered
 
-		// We can't simplify the query since we are searching shards which contain
-		// repos we aren't supposed to search.
+		// We can't simplify this filter since we are searching shards which
+		// contain repos it excludes.
 		if !filteredAll {
-			return filtered, and
+			continue
 		}
-
-		// We don't want to mutate the original and, so we clone it before
-		// mutating it.
-		and = &query.And{Children: slices.Clone(and.Children)}
 
 		// This optimization allows us to avoid the work done by
 		// indexData.simplify for each shard.
@@ -576,30 +938,35 @@ func doSelectRepoSet(shards []*rankedShard, and *query.And) ([]*rankedShard, que
 		// then at this point filtered is [foo bar] and q is the same. For each
 		// shard indexData.simplify will simplify to (and true (content baz)) ->
 		// (content baz). This work can be done now once, rather than per shard.
+		var replacement query.Q
 		switch c := c.(type) {
 		case *query.RepoSet, *query.RepoIDs, *query.Repo, *query.Meta:
-			and.Children[i] = &query.Const{Value: true}
-			return filtered, query.Simplify(and)
+			replacement = &query.Const{Value: true}
 
 		case *query.BranchesRepos:
 			// We can only replace if all the repos want the same branches. We
 			// simplify and just check that we are requesting 1 branch. The common
 			// case is just asking for HEAD, so this should be effective.
 			if len(c.List) != 1 {
-				return filtered, and
+				continue
 			}
 
 			// Every repo wants the same branches, so we can replace RepoBranches
 			// with a list of branch queries.
-			and.Children[i] = &query.Branch{Pattern: c.List[0].Branch, Exact: true}
-			return filtered, query.Simplify(and)
+			replacement = &query.Branch{Pattern: c.List[0].Branch, Exact: true}
 		}
 
-		// Stop after first RepoSet, otherwise we might append duplicate
-		// shards to `filtered`
-		return filtered, and
+		// We don't want to mutate the original and, so we clone it before
+		// mutating it.
+		if simplified == nil {
+			simplified = &query.And{Children: slices.Clone(and.Children)}
+		}
+		simplified.Children[i] = replacement
 	}
 
+	if simplified != nil {
+		return shards, query.Simplify(simplified)
+	}
 	return shards, and
 }
 
@@ -642,13 +1009,15 @@ func (ss *shardedSearcher) search(ctx, countCtx context.Context, q query.Q, opts
 		}
 		tr.Finish()
 	}()
-	ctx, cancel := context.WithCancel(ctx)
+	// A wall-time expiry after the last shard finished must not discard a complete exact result.
+	requestCtx := ctx
+	ctx, cancel := withMaxWallTime(ctx, opts)
 	defer cancel()
 
 	collectSender := newCollectSender(opts)
 
 	start := time.Now()
-	proc, err := ss.sched.Acquire(ctx)
+	proc, err := ss.acquire(ctx, opts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -681,14 +1050,15 @@ func (ss *shardedSearcher) search(ctx, countCtx context.Context, q query.Q, opts
 	copyFiles(aggregate)
 
 	if !loaded.ready {
-		aggregate.Stats.Crashes++
+		// We may have missed results due to not being fully loaded.
+		aggregate.Crashes++
 		mode.invalidateCounts()
 	}
 
-	aggregate.Stats.Wait = wait
-	aggregate.Stats.Duration = time.Since(start)
+	aggregate.Wait = wait
+	aggregate.Duration = time.Since(start)
 	if countCtx != nil {
-		if err := ctx.Err(); err != nil {
+		if err := requestCtx.Err(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -706,9 +1076,11 @@ func (ss *shardedSearcher) StreamSearch(ctx context.Context, q query.Q, opts *zo
 		}
 		tr.Finish()
 	}()
+	ctx, cancel := withMaxWallTime(ctx, opts)
+	defer cancel()
 
 	start := time.Now()
-	proc, err := ss.sched.Acquire(ctx)
+	proc, err := ss.acquire(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -756,7 +1128,7 @@ func (ss *shardedSearcher) StreamSearch(ctx context.Context, q query.Q, opts *zo
 		sender = limitSender(cancel, sender, truncator)
 	}
 
-	sender, flush := newFlushCollectSender(opts, sender)
+	sender, flush := newFlushCollectSender(opts, sender, start)
 
 	done, err := streamSearch(ctx, proc, q, opts, shards, sender)
 
@@ -915,6 +1287,14 @@ func (c *shardSearchCoordinator) stopLegacy() {
 	}
 }
 
+// undispatched is the number of shards not yet handed to a worker.
+func (c *shardSearchCoordinator) undispatched() int {
+	if c.next == nil {
+		return 0
+	}
+	return len(c.shards) - c.nextShard + 1
+}
+
 func (c *shardSearchCoordinator) dispatched() {
 	if c.next.retainResults {
 		c.pending.append(c.next.shard.priority)
@@ -941,8 +1321,10 @@ func (c *shardSearchCoordinator) consume(result *shardSearchResult) error {
 
 	c.mode.observeCounts(result.exactCounts)
 	if result.retainResults {
-		c.totalMatchCount += result.SearchResult.Stats.MatchCount
-		if c.opts.TotalMaxMatchCount > 0 && c.totalMatchCount > c.opts.TotalMaxMatchCount {
+		c.totalMatchCount += result.MatchCount
+		if c.opts.TotalMaxMatchCount > 0 && c.totalMatchCount > c.opts.TotalMaxMatchCount && c.mode.retainNextResult() {
+			// Undispatched shards add no results, so report them as skipped once, on a result we send.
+			result.ShardsSkipped += c.undispatched()
 			c.stopLegacy()
 		}
 	}
@@ -951,6 +1333,10 @@ func (c *shardSearchCoordinator) consume(result *shardSearchResult) error {
 	if result.retainResults {
 		result.Priority = result.priority
 		result.MaxPendingPriority = c.pending.max()
+		if c.next != nil && c.next.retainResults {
+			// Shards are sorted by priority, so the undispatched next one is the highest pending.
+			result.MaxPendingPriority = max(result.MaxPendingPriority, c.next.shard.priority)
+		}
 		sendByRepository(result.SearchResult, c.opts, c.sender)
 	}
 	if c.mode.shouldStopAfterResult() {
@@ -985,6 +1371,32 @@ func startShardSearchWorkers(ctx context.Context, workers int, mode *shardSearch
 		close(results)
 	}()
 	return search, results
+}
+
+// withMaxWallTime bounds ctx by opts.MaxWallTime. Callers apply it when the
+// request arrives so time spent waiting for the scheduler counts against it.
+func withMaxWallTime(ctx context.Context, opts *zoekt.SearchOptions) (context.Context, context.CancelFunc) {
+	if opts == nil || opts.MaxWallTime == 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, opts.MaxWallTime)
+}
+
+type searchOptionsKey struct{}
+
+// withSearchOptions marks ctx as belonging to a search with opts. A List made
+// with the returned context is admitted to the scheduler like that search,
+// with its scheduling class, and is shed if it waits too long. typeRepoSearcher
+// uses it to list the repositories that match a type:repo sub-query.
+func withSearchOptions(ctx context.Context, opts *zoekt.SearchOptions) context.Context {
+	return context.WithValue(ctx, searchOptionsKey{}, opts)
+}
+
+func schedulingClass(opts *zoekt.SearchOptions) zoekt.SchedulingClass {
+	if opts == nil {
+		return zoekt.SchedulingClassInteractive
+	}
+	return opts.SchedulingClass
 }
 
 // streamSearch is an internal helper since both Search and StreamSearch are
@@ -1027,13 +1439,8 @@ func streamSearchInternal(ctx context.Context, proc *process, q query.Q, opts *z
 		return func() {}, nil
 	}
 
-	var cancel context.CancelFunc
-	if opts.MaxWallTime == 0 {
-		ctx, cancel = context.WithCancel(ctx)
-	} else {
-		ctx, cancel = context.WithTimeout(ctx, opts.MaxWallTime)
-	}
-
+	// Search and StreamSearch already bound ctx by MaxWallTime.
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	// We set the number of workers to GOMAXPROCS, or the number of shards,
@@ -1124,7 +1531,9 @@ func sendByRepository(result *zoekt.SearchResult, opts *zoekt.SearchOptions, sen
 
 	fm := zoekt.FileMatch{}
 	for endIndex, fm = range result.Files {
-		if curRepoID != fm.RepositoryID {
+		// Repositories indexed without an ID all have RepositoryID 0, so
+		// compare names too.
+		if curRepoID != fm.RepositoryID || curRepoName != fm.Repository {
 			// Stats must stay aggregate-able, hence we sent the aggregate stats with the
 			// last event.
 			send(curRepoName, startIndex, endIndex, zoekt.Stats{})
@@ -1139,19 +1548,20 @@ func sendByRepository(result *zoekt.SearchResult, opts *zoekt.SearchOptions, sen
 }
 
 func observeMetrics(sr *zoekt.SearchResult) {
-	metricSearchContentBytesLoadedTotal.Add(float64(sr.Stats.ContentBytesLoaded))
-	metricSearchIndexBytesLoadedTotal.Add(float64(sr.Stats.IndexBytesLoaded))
-	metricSearchCrashesTotal.Add(float64(sr.Stats.Crashes))
-	metricSearchFileCountTotal.Add(float64(sr.Stats.FileCount))
-	metricSearchShardFilesConsideredTotal.Add(float64(sr.Stats.ShardFilesConsidered))
-	metricSearchFilesConsideredTotal.Add(float64(sr.Stats.FilesConsidered))
-	metricSearchFilesLoadedTotal.Add(float64(sr.Stats.FilesLoaded))
-	metricSearchFilesSkippedTotal.Add(float64(sr.Stats.FilesSkipped))
-	metricSearchShardsSkippedTotal.Add(float64(sr.Stats.ShardsSkipped))
-	metricSearchMatchCountTotal.Add(float64(sr.Stats.MatchCount))
-	metricSearchNgramMatchesTotal.Add(float64(sr.Stats.NgramMatches))
-	metricSearchNgramLookupsTotal.Add(float64(sr.Stats.NgramLookups))
-	metricSearchRegexpsConsideredTotal.Add(float64(sr.Stats.RegexpsConsidered))
+	metricSearchContentBytesLoadedTotal.Add(float64(sr.ContentBytesLoaded))
+	metricSearchIndexBytesLoadedTotal.Add(float64(sr.IndexBytesLoaded))
+	metricSearchCrashesTotal.Add(float64(sr.Crashes))
+	metricSearchFileCountTotal.Add(float64(sr.FileCount))
+	metricSearchShardFilesConsideredTotal.Add(float64(sr.ShardFilesConsidered))
+	metricSearchFilesConsideredTotal.Add(float64(sr.FilesConsidered))
+	metricSearchFilesLoadedTotal.Add(float64(sr.FilesLoaded))
+	metricSearchFilesSkippedTotal.Add(float64(sr.FilesSkipped))
+	metricSearchFilesSkippedDueToCancellationTotal.Add(float64(sr.FilesSkippedDueToCancellation))
+	metricSearchShardsSkippedTotal.Add(float64(sr.ShardsSkipped))
+	metricSearchMatchCountTotal.Add(float64(sr.MatchCount))
+	metricSearchNgramMatchesTotal.Add(float64(sr.NgramMatches))
+	metricSearchNgramLookupsTotal.Add(float64(sr.NgramLookups))
+	metricSearchRegexpsConsideredTotal.Add(float64(sr.RegexpsConsidered))
 }
 
 func copySlice(src *[]byte) {
@@ -1178,8 +1588,25 @@ func copyFiles(sr *zoekt.SearchResult) {
 	}
 }
 
+func logShardCrash(operation string, s zoekt.Searcher, q query.Q, recovered any, stack []byte) {
+	fields := []slog.Attr{
+		slog.String("operation", operation),
+		slog.String("shard", s.String()),
+		slog.String("query", q.String()),
+		slog.String("stacktrace", string(stack)),
+	}
+
+	if err, ok := recovered.(error); ok {
+		fields = append(fields, slog.Any("error", err))
+	} else {
+		fields = append(fields, slog.String("panic", fmt.Sprint(recovered)))
+	}
+
+	shardRecoveryLogger().LogAttrs(context.Background(), slog.LevelError, "crashed shard", fields...)
+}
+
 func searchOneShard(ctx context.Context, s zoekt.Searcher, q query.Q, opts *zoekt.SearchOptions) (sr *zoekt.SearchResult, err error) {
-	sr, _, err = runShardSearch(s, func() (*zoekt.SearchResult, *zoekt.ExactSearchCounts, error) {
+	sr, _, err = runShardSearch(s, q, func() (*zoekt.SearchResult, *zoekt.ExactSearchCounts, error) {
 		result, searchErr := s.Search(ctx, q, opts)
 		return result, nil, searchErr
 	})
@@ -1187,7 +1614,7 @@ func searchOneShard(ctx context.Context, s zoekt.Searcher, q query.Q, opts *zoek
 }
 
 func searchOneShardWithExactCount(ctx, countCtx context.Context, s zoekt.Searcher, q query.Q, opts *zoekt.SearchOptions) (sr *zoekt.SearchResult, counts *zoekt.ExactSearchCounts, err error) {
-	return runShardSearch(s, func() (*zoekt.SearchResult, *zoekt.ExactSearchCounts, error) {
+	return runShardSearch(s, q, func() (*zoekt.SearchResult, *zoekt.ExactSearchCounts, error) {
 		counted, ok := s.(zoekt.CountedSearcher)
 		if !ok {
 			return nil, nil, zoekt.ErrExactCountUnsupported
@@ -1196,17 +1623,17 @@ func searchOneShardWithExactCount(ctx, countCtx context.Context, s zoekt.Searche
 	})
 }
 
-func runShardSearch(s zoekt.Searcher, search func() (*zoekt.SearchResult, *zoekt.ExactSearchCounts, error)) (sr *zoekt.SearchResult, counts *zoekt.ExactSearchCounts, err error) {
+func runShardSearch(s zoekt.Searcher, q query.Q, search func() (*zoekt.SearchResult, *zoekt.ExactSearchCounts, error)) (sr *zoekt.SearchResult, counts *zoekt.ExactSearchCounts, err error) {
 	metricSearchShardRunning.Inc()
 	defer func() {
 		metricSearchShardRunning.Dec()
 		if e := recover(); e != nil {
-			log.Printf("[ERROR] crashed shard: %s: %#v, %s", s, e, debug.Stack())
+			logShardCrash("search", s, q, e, debug.Stack())
 
 			if sr == nil {
 				sr = &zoekt.SearchResult{}
 			}
-			sr.Stats.Crashes = 1
+			sr.Crashes = 1
 			counts = nil
 		}
 	}()
@@ -1223,7 +1650,7 @@ func listOneShard(ctx context.Context, s zoekt.Searcher, q query.Q, opts *zoekt.
 	defer func() {
 		metricListShardRunning.Dec()
 		if r := recover(); r != nil {
-			log.Printf("[ERROR] crashed shard: %s: %s, %s", s.String(), r, debug.Stack())
+			logShardCrash("list", s, q, r, debug.Stack())
 			sink <- shardListResult{
 				&zoekt.RepoList{Crashes: 1}, nil,
 			}
@@ -1255,7 +1682,15 @@ func (ss *shardedSearcher) List(ctx context.Context, q query.Q, opts *zoekt.List
 		isAll = c.Value
 	}
 
-	proc, err := ss.sched.Acquire(ctx)
+	// List is not shed: clients use it to learn what is indexed, so a
+	// rejection does more harm than waiting. A List that evaluates a type:repo
+	// sub-query is part of a search though, so it is admitted like that search.
+	var proc *process
+	if searchOpts, ok := ctx.Value(searchOptionsKey{}).(*zoekt.SearchOptions); ok {
+		proc, err = ss.acquire(ctx, searchOpts)
+	} else {
+		proc, err = ss.sched.Acquire(ctx, zoekt.SchedulingClassInteractive)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1394,6 +1829,11 @@ func (s *shardedSearcher) getLoaded() loaded {
 	}
 }
 
+// Ready reports whether all shards present at startup have finished loading.
+func (s *shardedSearcher) Ready() bool {
+	return s.ready.Load()
+}
+
 func mkRankedShard(s zoekt.Searcher) *rankedShard {
 	q := query.Const{Value: true}
 	// We need to use WithUnsafeContext here, otherwise we cannot return a proper
@@ -1401,7 +1841,7 @@ func mkRankedShard(s zoekt.Searcher) *rankedShard {
 	// rankedShard.repos being set.
 	result, err := s.List(systemtenant.WithUnsafeContext(context.Background()), &q, nil)
 	if err != nil {
-		log.Printf("[ERROR] mkRankedShard(%s): failed to cache repository list: %v", s, err)
+		slog.Error("failed to cache repository list for shard", "shard", s.String(), "error", err)
 		return &rankedShard{Searcher: s}
 	}
 
@@ -1510,13 +1950,13 @@ func (s *shardedSearcher) replace(shards map[string]zoekt.Searcher) {
 	metricShardsLoaded.Set(float64(len(ranked)))
 }
 
-func loadShard(fn string) (zoekt.Searcher, error) {
+func loadShard(fn string, openIndexFile IndexFileOpener) (zoekt.Searcher, error) {
 	f, err := os.Open(fn)
 	if err != nil {
 		return nil, err
 	}
 
-	iFile, err := index.NewIndexFile(f)
+	iFile, err := openIndexFile(f)
 	if err != nil {
 		return nil, err
 	}

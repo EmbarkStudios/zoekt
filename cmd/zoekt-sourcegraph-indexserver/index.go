@@ -3,25 +3,20 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
 	"errors"
 	"fmt"
-	"io"
-	"net/url"
-	"os"
+	"log/slog"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	sglog "github.com/sourcegraph/log"
-
 	"github.com/sourcegraph/zoekt"
 	configv1 "github.com/sourcegraph/zoekt/cmd/zoekt-sourcegraph-indexserver/grpc/protos/sourcegraph/zoekt/configuration/v1"
 	"github.com/sourcegraph/zoekt/index"
 	"github.com/sourcegraph/zoekt/internal/ctags"
+	"github.com/sourcegraph/zoekt/internal/logging"
 )
 
 const defaultIndexingTimeout = 1*time.Hour + 30*time.Minute
@@ -61,6 +56,11 @@ type IndexOptions struct {
 	// Archived is true if the repository is archived.
 	Archived bool
 
+	// CacheGitRepo retains the shallow clone between indexing jobs to avoid
+	// repeatedly transferring unchanged monorepo content. See git_cache.go for
+	// the bounded lifetime; this does not affect the resulting search index.
+	CacheGitRepo bool
+
 	// Map from language to scip-ctags, universal-ctags, or neither
 	LanguageMap ctags.LanguageMap
 
@@ -84,9 +84,6 @@ type indexArgs struct {
 
 	// Parallelism is the number of shards to compute in parallel.
 	Parallelism int
-
-	// FileLimit is the maximum size of a file
-	FileLimit int
 
 	// UseDelta is true if we want to use the new delta indexer. This should
 	// only be true for repositories we explicitly enable.
@@ -126,7 +123,7 @@ func (o *indexArgs) BuildOptions() *index.Options {
 		},
 		IndexDir:         o.IndexDir,
 		Parallelism:      o.Parallelism,
-		SizeMax:          o.FileLimit,
+		SizeMax:          MaxFileSize,
 		LargeFiles:       o.LargeFiles,
 		CTagsMustSucceed: o.Symbols,
 		DisableCTags:     !o.Symbols,
@@ -174,8 +171,8 @@ type gitIndexConfig struct {
 	timeout time.Duration
 }
 
-func gitIndex(ctx context.Context, c gitIndexConfig, o *indexArgs, sourcegraph Sourcegraph, l sglog.Logger) error {
-	logger := l.Scoped("gitIndex")
+func gitIndex(ctx context.Context, c gitIndexConfig, o *indexArgs, sourcegraph Sourcegraph, l *slog.Logger) error {
+	logger := logging.Scoped(l, "gitIndex")
 
 	if len(o.Branches) == 0 {
 		return errors.New("zoekt-git-index requires 1 or more branches")
@@ -192,160 +189,12 @@ func gitIndex(ctx context.Context, c gitIndexConfig, o *indexArgs, sourcegraph S
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	gitDir, err := tmpGitDir(o.Name)
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(gitDir) // best-effort cleanup
-
-	err = fetchRepo(ctx, gitDir, o, c, logger)
-	if err != nil {
-		return err
-	}
-
-	err = setZoektConfig(ctx, gitDir, o, c)
-	if err != nil {
-		return err
-	}
-
-	err = indexRepo(ctx, gitDir, sourcegraph, o, c, logger)
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func fetchRepo(ctx context.Context, gitDir string, o *indexArgs, c gitIndexConfig, logger sglog.Logger) error {
-	// Create a repo to fetch into
-	cmd := exec.CommandContext(ctx, "git",
-		// use a random default branch. This is so that HEAD isn't a symref to a
-		// branch that is indexed. For example if you are indexing
-		// HEAD,master. Then HEAD would be pointing to master by default.
-		"-c", "init.defaultBranch=nonExistentBranchBB0FOFCH32",
-		"init",
-		// we don't need a working copy
-		"--bare",
-		gitDir)
-	cmd.Stdin = &bytes.Buffer{}
-	if err := c.runCmd(cmd); err != nil {
-		return err
-	}
-
-	var fetchDuration time.Duration
-	successfullyFetchedCommitsCount := 0
-	allFetchesSucceeded := true
-
-	defer func() {
-		success := strconv.FormatBool(allFetchesSucceeded)
-		name := repoNameForMetric(o.Name)
-		metricFetchDuration.WithLabelValues(success, name).Observe(fetchDuration.Seconds())
-	}()
-
-	runFetch := func(branches []zoekt.RepositoryBranch) error {
-		// We shallow fetch each commit specified in zoekt.Branches. This requires
-		// the server to have configured both uploadpack.allowAnySHA1InWant and
-		// uploadpack.allowFilter. (See gitservice.go in the Sourcegraph repository)
-		fetchArgs := []string{
-			"-C", gitDir,
-			"-c", "protocol.version=2",
-			"-c", "http.extraHeader=X-Sourcegraph-Actor-UID: internal",
-			"-c", "http.extraHeader=X-Sourcegraph-Tenant-ID: " + strconv.Itoa(o.TenantID),
-			"fetch", "--depth=1", "--no-tags",
-		}
-
-		// If there are no exceptions to MaxFileSize (1MB), we can avoid fetching these large files.
-		if len(o.LargeFiles) == 0 {
-			fetchArgs = append(fetchArgs, "--filter=blob:limit=1m")
-		}
-
-		fetchArgs = append(fetchArgs, o.CloneURL)
-
-		var commits []string
-		for _, b := range branches {
-			commits = append(commits, b.Version)
-		}
-
-		fetchArgs = append(fetchArgs, commits...)
-
-		cmd = exec.CommandContext(ctx, "git", fetchArgs...)
-		cmd.Stdin = &bytes.Buffer{}
-
-		start := time.Now()
-		err := c.runCmd(cmd)
-		fetchDuration += time.Since(start)
-
-		if err != nil {
-			allFetchesSucceeded = false
-			var bs []string
-			for _, b := range branches {
-				bs = append(bs, b.String())
-			}
-
-			formattedBranches := strings.Join(bs, ", ")
-			return fmt.Errorf("fetching %s: %w", formattedBranches, err)
-		}
-
-		successfullyFetchedCommitsCount += len(commits)
-		return nil
-	}
-
-	fetchPriorAndLatestCommits := func() error {
-		prior, err := priorBranches(c, o)
-		if err != nil {
+	return gitCache.withFetchedRepo(ctx, c, o, logger, func(gitDir string) error {
+		if err := setZoektConfig(ctx, gitDir, o, c); err != nil {
 			return err
 		}
-
-		var allBranches []zoekt.RepositoryBranch
-		allBranches = append(allBranches, o.Branches...)
-		allBranches = append(allBranches, prior...)
-
-		return runFetch(allBranches)
-	}
-
-	fetchOnlyLatestCommits := func() error {
-		return runFetch(o.Branches)
-	}
-
-	if o.UseDelta {
-		err := fetchPriorAndLatestCommits()
-		if err != nil {
-			name := o.BuildOptions().RepositoryDescription.Name
-			id := o.BuildOptions().RepositoryDescription.ID
-
-			errorLog.Printf("delta build: failed to prepare delta build for %q (ID %d): failed to fetch both latest and prior commits: %s", name, id, err)
-			err = fetchOnlyLatestCommits()
-			if err != nil {
-				return err
-			}
-		}
-	} else {
-		err := fetchOnlyLatestCommits()
-		if err != nil {
-			return err
-		}
-	}
-
-	// We then create the relevant refs for each fetched commit.
-	for _, b := range o.Branches {
-		ref := b.Name
-		if ref != "HEAD" {
-			ref = "refs/heads/" + ref
-		}
-		cmd := exec.CommandContext(ctx, "git", "-C", gitDir, "update-ref", ref, b.Version)
-		cmd.Stdin = &bytes.Buffer{}
-		if err := c.runCmd(cmd); err != nil {
-			return fmt.Errorf("failed update-ref %s to %s: %w", ref, b.Version, err)
-		}
-	}
-
-	logger.Debug("successfully fetched git data",
-		sglog.String("repo", o.Name),
-		sglog.Uint32("id", o.RepoID),
-		sglog.Int("commits_count", successfullyFetchedCommitsCount),
-		sglog.Duration("duration", fetchDuration),
-	)
-	return nil
+		return indexRepo(ctx, gitDir, sourcegraph, o, c, logger)
+	})
 }
 
 func setZoektConfig(ctx context.Context, gitDir string, o *indexArgs, c gitIndexConfig) error {
@@ -374,7 +223,7 @@ func setZoektConfig(ctx context.Context, gitDir string, o *indexArgs, c gitIndex
 	return nil
 }
 
-func indexRepo(ctx context.Context, gitDir string, sourcegraph Sourcegraph, o *indexArgs, c gitIndexConfig, logger sglog.Logger) error {
+func indexRepo(ctx context.Context, gitDir string, sourcegraph Sourcegraph, o *indexArgs, c gitIndexConfig, logger *slog.Logger) error {
 	args := []string{
 		"-submodules=false",
 	}
@@ -382,9 +231,7 @@ func indexRepo(ctx context.Context, gitDir string, sourcegraph Sourcegraph, o *i
 	// Even though we check for incremental in this process, we still pass it
 	// in just in case we regress in how we check in process. We will still
 	// notice thanks to metrics and increased load on gitserver.
-	if o.Incremental {
-		args = append(args, "-incremental")
-	}
+	args = append(args, fmt.Sprintf("-incremental=%v", o.Incremental))
 
 	var branches []string
 	for _, b := range o.Branches {
@@ -409,6 +256,14 @@ func indexRepo(ctx context.Context, gitDir string, sourcegraph Sourcegraph, o *i
 	args = append(args, gitDir)
 
 	cmd := exec.CommandContext(ctx, "zoekt-git-index", args...)
+	// Our size-filtered fetch intentionally leaves large blobs on the promisor
+	// remote. cat-file's size filter does not prevent fetching them: Git first
+	// hydrates a missing blob to learn its size, potentially using large amounts
+	// of memory in index-pack, and only then reports it as excluded (CU-3083).
+	// Disable lazy fetching for indexing, not for the preceding fetch or the
+	// standalone CLI. Large-file exceptions are already fetched without a filter.
+	// Preserve the inherited environment, including tenant enforcement settings.
+	cmd.Env = append(cmd.Environ(), "GIT_NO_LAZY_FETCH=1")
 	cmd.Stdin = &bytes.Buffer{}
 	if err := c.runCmd(cmd); err != nil {
 		return err
@@ -427,22 +282,6 @@ func priorBranches(c gitIndexConfig, o *indexArgs) ([]zoekt.RepositoryBranch, er
 	}
 
 	return existingRepository.Branches, nil
-}
-
-func tmpGitDir(name string) (string, error) {
-	abs := url.QueryEscape(name)
-	if len(abs) > 200 {
-		h := sha1.New()
-		_, _ = io.WriteString(h, abs)
-		abs = abs[:200] + fmt.Sprintf("%x", h.Sum(nil))[:8]
-	}
-	dir := filepath.Join(os.TempDir(), abs+".git")
-	if _, err := os.Stat(dir); err == nil {
-		if err := os.RemoveAll(dir); err != nil {
-			return "", err
-		}
-	}
-	return dir, nil
 }
 
 // FromProto converts a ZoektIndexOptions proto message into an IndexOptions struct.
@@ -466,6 +305,8 @@ func (o *IndexOptions) FromProto(x *configv1.ZoektIndexOptions) {
 		Symbols:    x.GetSymbols(),
 		Branches:   branches,
 		Name:       x.GetName(),
+
+		CacheGitRepo: x.GetCacheGitRepo(),
 
 		Priority: x.GetPriority(),
 

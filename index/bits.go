@@ -17,6 +17,7 @@ package index
 import (
 	"cmp"
 	"encoding/binary"
+	"errors"
 	"math"
 	"sort"
 	"unicode"
@@ -56,25 +57,131 @@ func toLower(in []byte) []byte {
 	return out
 }
 
-// compare 'lower' and 'mixed', where lower is the needle. 'mixed' may
-// be larger than 'lower'. Returns whether there was a match, and if
-// yes, the byte size of the match.
-func caseFoldingEqualsRunes(lower, mixed []byte) (int, bool) {
-	matchTotal := 0
-	for len(lower) > 0 && len(mixed) > 0 {
-		lr, lsz := utf8.DecodeRune(lower)
-		lower = lower[lsz:]
+var asciiLower = func() [256]byte {
+	var lower [256]byte
+	for i := range lower {
+		lower[i] = byte(i)
+		if i >= 'A' && i <= 'Z' {
+			lower[i] |= 0x20
+		}
+	}
+	return lower
+}()
 
-		mr, msz := utf8.DecodeRune(mixed)
-		mixed = mixed[msz:]
-		matchTotal += msz
+// Compare pattern and mixed using Unicode simple folding. Mixed may be larger
+// than pattern. Return the byte size of the match, whether there was a match,
+// and whether mixed ended before pattern. The optional lowered pattern must be
+// toLower(pattern); it keeps mismatch extent checks cheap when lowercasing
+// shortens the pattern.
+func caseFoldingEqualsRunes(pattern, mixed []byte, lowered ...[]byte) (int, bool, bool) {
+	pi, mi := 0, 0
+	// pi-lowerDelta is the corresponding byte offset in the lowered pattern.
+	lowerDelta := 0
+	for pi < len(pattern) && mi < len(mixed) {
+		pb, mb := pattern[pi], mixed[mi]
+		// Fast path for ASCII character matching, done for performance.
+		if pb|mb < utf8.RuneSelf {
+			if asciiLower[pb] != asciiLower[mb] {
+				extent := pattern[pi:]
+				if len(lowered) != 0 {
+					extent = lowered[0][pi-lowerDelta:]
+				}
+				return 0, false, !hasEnoughRunes(mixed[mi:], extent)
+			}
+			pi++
+			mi++
+			continue
+		}
 
-		if lr != unicode.ToLower(mr) {
-			return 0, false
+		pr, psz := utf8.DecodeRune(pattern[pi:])
+		if len(lowered) != 0 {
+			// toLower produces valid UTF-8; only the leading byte is needed.
+			lsz := 1
+			switch b := lowered[0][pi-lowerDelta]; {
+			case b >= 0xf0:
+				lsz = 4
+			case b >= 0xe0:
+				lsz = 3
+			case b >= 0xc0:
+				lsz = 2
+			}
+			lowerDelta += psz - lsz
+		}
+		pi += psz
+		mr, msz := utf8.DecodeRune(mixed[mi:])
+		mi += msz
+
+		if pr == mr {
+			continue
+		}
+		if pr > mr {
+			pr, mr = mr, pr
+		}
+		var r rune
+		if mr <= unicode.MaxLatin1 {
+			// Lowercasing is enough when both runes are in Latin-1.
+			r = unicode.ToLower(pr)
+		} else {
+			// SimpleFold returns the next larger rune, or wraps to the smallest.
+			r = unicode.SimpleFold(pr)
+			for r > pr && r < mr {
+				r = unicode.SimpleFold(r)
+			}
+		}
+		if r != mr {
+			extent := pattern[pi:]
+			if len(lowered) != 0 {
+				extent = lowered[0][pi-lowerDelta:]
+			}
+			return 0, false, !hasEnoughRunes(mixed[mi:], extent)
 		}
 	}
 
-	return matchTotal, len(lower) == 0
+	return mi, pi == len(pattern), pi < len(pattern)
+}
+
+// runesEqual compares pattern with the start of content rune by rune,
+// decoding invalid UTF-8 as utf8.RuneError like the index does. It returns
+// the byte size of the match, whether there was a match, and whether content
+// ended before pattern.
+func runesEqual(pattern, content []byte) (int, bool, bool) {
+	pi, ci := 0, 0
+	for pi < len(pattern) && ci < len(content) {
+		pr, psz := utf8.DecodeRune(pattern[pi:])
+		cr, csz := utf8.DecodeRune(content[ci:])
+		if pr != cr {
+			return 0, false, !hasEnoughRunes(content[ci:], pattern[pi:])
+		}
+		pi += psz
+		ci += csz
+	}
+	return ci, pi == len(pattern), pi < len(pattern)
+}
+
+func hasEnoughRunes(mixed, pattern []byte) bool {
+	// A UTF-8 rune occupies at most UTFMax bytes, and pattern cannot contain
+	// more runes than bytes. A sufficiently long mixed suffix therefore proves
+	// the candidate span fits without walking either slice. In practice this
+	// keeps ordinary mismatches constant-time and reserves the exact scan below
+	// for candidates close enough to the document end to be truncated.
+	if len(mixed)/utf8.UTFMax >= len(pattern) {
+		return true
+	}
+
+	// Compare only rune availability, not values: the caller already knows the
+	// candidate mismatches. Reaching the end of mixed first means the candidate's
+	// expected rune span crosses the document boundary, which is a corrupt index
+	// invariant rather than an ordinary non-match.
+	for len(pattern) > 0 {
+		if len(mixed) == 0 {
+			return false
+		}
+		_, sz := utf8.DecodeRune(pattern)
+		pattern = pattern[sz:]
+		_, sz = utf8.DecodeRune(mixed)
+		mixed = mixed[sz:]
+	}
+	return true
 }
 
 type ngram uint64
@@ -199,8 +306,16 @@ func marshalDocSections(secs []DocumentSection) []byte {
 	return toSizedDeltas(ints)
 }
 
-func unmarshalDocSections(data []byte, ds []DocumentSection) []DocumentSection {
+// errCorruptVarint is returned by the delta decoders when binary.Uvarint
+// reports a truncated or overflowing varint. Without this check a truncated
+// varint (n == 0) never advances the input, so the decode loop never ends.
+var errCorruptVarint = errors.New("truncated or overflowing varint")
+
+func unmarshalDocSections(data []byte, ds []DocumentSection) ([]DocumentSection, error) {
 	sz, m := binary.Uvarint(data)
+	if m < 0 {
+		return nil, errCorruptVarint
+	}
 	data = data[m:]
 
 	if cap(ds) < int(sz)/2 {
@@ -216,30 +331,24 @@ func unmarshalDocSections(data []byte, ds []DocumentSection) []DocumentSection {
 		var d DocumentSection
 
 		delta, m := binary.Uvarint(data)
+		if m <= 0 {
+			return nil, errCorruptVarint
+		}
 		last += uint32(delta)
 		data = data[m:]
 		d.Start = last
 
 		delta, m = binary.Uvarint(data)
+		if m <= 0 {
+			return nil, errCorruptVarint
+		}
 		last += uint32(delta)
 		data = data[m:]
 		d.End = last
 
 		ds = append(ds, d)
 	}
-	return ds
-}
-
-type ngramSlice []ngram
-
-func (p ngramSlice) Len() int { return len(p) }
-
-func (p ngramSlice) Less(i, j int) bool {
-	return p[i] < p[j]
-}
-
-func (p ngramSlice) Swap(i, j int) {
-	p[i], p[j] = p[j], p[i]
+	return ds, nil
 }
 
 func toSizedDeltas(offsets []uint32) []byte {
@@ -261,8 +370,11 @@ func toSizedDeltas(offsets []uint32) []byte {
 	return deltas
 }
 
-func fromSizedDeltas(data []byte, ps []uint32) []uint32 {
+func fromSizedDeltas(data []byte, ps []uint32) ([]uint32, error) {
 	sz, m := binary.Uvarint(data)
+	if m < 0 {
+		return nil, errCorruptVarint
+	}
 	data = data[m:]
 
 	if cap(ps) < int(sz) {
@@ -274,12 +386,15 @@ func fromSizedDeltas(data []byte, ps []uint32) []uint32 {
 	var last uint32
 	for len(data) > 0 {
 		delta, m := binary.Uvarint(data)
+		if m <= 0 {
+			return nil, errCorruptVarint
+		}
 		offset := last + uint32(delta)
 		last = offset
 		data = data[m:]
 		ps = append(ps, offset)
 	}
-	return ps
+	return ps, nil
 }
 
 func toSizedDeltas16(offsets []uint16) []byte {
@@ -301,8 +416,11 @@ func toSizedDeltas16(offsets []uint16) []byte {
 	return deltas
 }
 
-func fromSizedDeltas16(data []byte, ps []uint16) []uint16 {
+func fromSizedDeltas16(data []byte, ps []uint16) ([]uint16, error) {
 	sz, m := binary.Uvarint(data)
+	if m < 0 {
+		return nil, errCorruptVarint
+	}
 	data = data[m:]
 
 	if cap(ps) < int(sz) {
@@ -314,15 +432,18 @@ func fromSizedDeltas16(data []byte, ps []uint16) []uint16 {
 	var last uint16
 	for len(data) > 0 {
 		delta, m := binary.Uvarint(data)
+		if m <= 0 {
+			return nil, errCorruptVarint
+		}
 		offset := last + uint16(delta)
 		last = offset
 		data = data[m:]
 		ps = append(ps, offset)
 	}
-	return ps
+	return ps, nil
 }
 
-func fromDeltas(data []byte, buf []uint32) []uint32 {
+func fromDeltas(data []byte, buf []uint32) ([]uint32, error) {
 	buf = buf[:0]
 	if cap(buf) < len(data)/2 {
 		buf = make([]uint32, 0, len(data)/2)
@@ -331,12 +452,15 @@ func fromDeltas(data []byte, buf []uint32) []uint32 {
 	var last uint32
 	for len(data) > 0 {
 		delta, m := binary.Uvarint(data)
+		if m <= 0 {
+			return nil, errCorruptVarint
+		}
 		offset := last + uint32(delta)
 		last = offset
 		data = data[m:]
 		buf = append(buf, offset)
 	}
-	return buf
+	return buf, nil
 }
 
 type runeOffsetCorrection struct {
@@ -358,7 +482,11 @@ type runeOffsetMap []runeOffsetCorrection
 //
 // The input is a sequence of y values that we expect to increase by 100 each,
 // so we just store (x, y) points where the expectation is violated.
-func makeRuneOffsetMap(off []uint32) runeOffsetMap {
+//
+// endRune and endByte are the corpus size in runes and bytes. The builder only
+// samples at the start of a rune, so when endRune is a multiple of
+// runeOffsetFrequency, off has no sample for it and we derive one.
+func makeRuneOffsetMap(off []uint32, endRune, endByte uint32) runeOffsetMap {
 	expected := uint32(0)
 	tmp := []runeOffsetCorrection{}
 	for runeOffset, byteOffset := range off {
@@ -367,6 +495,9 @@ func makeRuneOffsetMap(off []uint32) runeOffsetMap {
 			expected = byteOffset
 		}
 		expected += runeOffsetFrequency
+	}
+	if uint64(len(off))*runeOffsetFrequency == uint64(endRune) && endByte != expected {
+		tmp = append(tmp, runeOffsetCorrection{endRune, endByte})
 	}
 	// copy the slice to ensure it doesn't waste unused trailing capacity
 	out := make([]runeOffsetCorrection, len(tmp))
@@ -378,12 +509,12 @@ func makeRuneOffsetMap(off []uint32) runeOffsetMap {
 // runes to traverse, given the granularity of runeOffsetFrequency.
 //
 // It does this by finding the nearest point to interpolate from in the map.
-func (m runeOffsetMap) lookup(runeOffset uint32) (uint32, uint32) {
+func (m runeOffsetMap) lookup(runeOffset uint32) (uint64, uint32) {
 	left := runeOffset % runeOffsetFrequency
 	runeOffset -= left
 	slen := len(m)
 	if slen == 0 {
-		return runeOffset, left
+		return uint64(runeOffset), left
 	}
 	// sort.Search finds the *first* index for which the predicate is true,
 	// but we want to find the *last* index for which the predicate is true.
@@ -394,9 +525,9 @@ func (m runeOffsetMap) lookup(runeOffset uint32) (uint32, uint32) {
 	idx = slen - 1 - idx
 	// idx is now in the range [-1, len(m))-- -1 indicates that the offset is smaller
 	// than the first entry in the map, so no correction is necessary.
-	byteOff := runeOffset
+	byteOff := uint64(runeOffset)
 	if idx >= 0 {
-		byteOff = m[idx].byteOffset + runeOffset - m[idx].runeOffset
+		byteOff = uint64(m[idx].byteOffset) + uint64(runeOffset) - uint64(m[idx].runeOffset)
 	}
 	return byteOff, left
 }

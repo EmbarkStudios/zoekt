@@ -2,9 +2,10 @@ package index
 
 import (
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,6 +30,10 @@ func Merge(dstDir string, files ...IndexFile) (tmpName, dstName string, _ error)
 	ib, err := merge(ds...)
 	if err != nil {
 		return "", "", err
+	}
+	// A compound shard without repositories cannot be loaded by NewSearcher.
+	if len(ib.repoList) == 0 {
+		return "", "", errors.New("merge: no repositories left to merge")
 	}
 
 	hasher := sha1.New()
@@ -83,8 +88,10 @@ func builderWriteAll(fn string, ib *ShardBuilder) error {
 		return err
 	}
 
-	log.Printf("finished shard %s: %d index bytes (overhead %3.1f)", fn, fi.Size(),
-		float64(fi.Size())/float64(ib.ContentSize()+1))
+	slog.Info("finished shard",
+		"shard", fn,
+		"index_bytes", fi.Size(),
+		"overhead", float64(fi.Size())/float64(ib.ContentSize()+1))
 
 	return nil
 }
@@ -98,7 +105,7 @@ func merge(ds ...*indexData) (*ShardBuilder, error) {
 		return ds[i].repoMetaData[0].GetPriority() > ds[j].repoMetaData[0].GetPriority()
 	})
 
-	sb := newShardBuilder()
+	sb := newShardBuilder(0)
 	sb.indexFormatVersion = NextIndexFormatVersion
 
 	for _, d := range ds {
@@ -116,16 +123,11 @@ func merge(ds ...*indexData) (*ShardBuilder, error) {
 				}
 				lastRepoID = repoID
 
-				// Initialize repo metadata if it does not already exist.
-				repo := d.repoMetaData[repoID]
-				if repo.Metadata == nil {
-					repo.Metadata = make(map[string]string)
-				}
-
 				// TODO we are losing empty repos on merging since we only get here if
 				// there is an associated document.
 
-				if err := sb.setRepository(&d.repoMetaData[repoID]); err != nil {
+				repo := d.repoMetaWithTombstones(repoID)
+				if err := sb.setRepository(&repo); err != nil {
 					return nil, err
 				}
 			}
@@ -164,7 +166,14 @@ func Explode(dstDir string, inputShard string) error {
 		}
 	}()
 	if err != nil {
-		return fmt.Errorf("zoekt.Explode: %w", err)
+		// A compound shard with no repositories (for example after all of its
+		// repos have been tombstoned and merged out) has nothing to explode into
+		// simple shards. It holds no data and cannot be loaded by zoekt-webserver,
+		// so treat it as empty and fall through to remove the input shard below
+		// rather than leaving it on disk to fail on every reload.
+		if !errors.Is(err, ErrEmptyShard) {
+			return fmt.Errorf("zoekt.Explode: %w", err)
+		}
 	}
 
 	// remove the input shard first to avoid duplicate indexes. In the worst case,
@@ -184,7 +193,7 @@ func Explode(dstDir string, inputShard string) error {
 	// best effort rename shards.
 	for tmpFn, dstFn := range exploded {
 		if err := os.Rename(tmpFn, dstFn); err != nil {
-			log.Printf("explode: rename failed: %s", err)
+			slog.Warn("explode rename failed", "error", err)
 		}
 	}
 
@@ -246,9 +255,10 @@ func explode(dstDir string, f IndexFile, ibFuncs ...shardBuilderFunc) (map[strin
 				}
 			}
 
-			sb = newShardBuilder()
+			sb = newShardBuilder(0)
 			sb.indexFormatVersion = IndexFormatVersion
-			if err := sb.setRepository(&d.repoMetaData[repoID]); err != nil {
+			repo := d.repoMetaWithTombstones(repoID)
+			if err := sb.setRepository(&repo); err != nil {
 				return shardNames, err
 			}
 		}
@@ -275,6 +285,7 @@ func addDocument(d *indexData, ib *ShardBuilder, repoID int, docID uint32) error
 		// Branches set below since it requires lookups
 		SubRepositoryPath: d.subRepoPaths[repoID][d.subRepos[docID]],
 		Language:          d.languageMap[d.getLanguage(docID)],
+		Category:          d.getCategory(docID),
 		// SkipReason not set, will be part of content from original indexer.
 	}
 
@@ -295,7 +306,7 @@ func addDocument(d *indexData, ib *ShardBuilder, repoID int, docID uint32) error
 	// calculate branches
 	{
 		mask := d.fileBranchMasks[docID]
-		id := uint32(1)
+		id := uint64(1)
 		for mask != 0 {
 			if mask&0x1 != 0 {
 				doc.Branches = append(doc.Branches, d.branchNames[repoID][uint(id)])

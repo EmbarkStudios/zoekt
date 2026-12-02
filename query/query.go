@@ -17,20 +17,17 @@ package query
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"reflect"
 	"regexp/syntax"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/RoaringBitmap/roaring"
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/grafana/regexp"
 
 	"github.com/sourcegraph/zoekt/internal/syntaxutil"
 )
-
-var _ = log.Println
 
 // Q is a representation for a possibly hierarchical search query.
 type Q interface {
@@ -79,6 +76,11 @@ type Regexp struct {
 	CaseSensitive bool
 }
 
+// RegexpString returns the marshaled raw regexp pattern for q.
+func (q *Regexp) RegexpString() string {
+	return syntaxutil.RegexpString(q.Regexp)
+}
+
 func (q *Regexp) String() string {
 	pref := ""
 	if q.FileName {
@@ -87,7 +89,7 @@ func (q *Regexp) String() string {
 	if q.CaseSensitive {
 		pref = "case_" + pref
 	}
-	return fmt.Sprintf("%sregex:%q", pref, syntaxutil.RegexpString(q.Regexp))
+	return fmt.Sprintf("%sregex:%q", pref, q.RegexpString())
 }
 
 // gobRegexp wraps Regexp to make it gob-encodable/decodable. Regexp contains syntax.Regexp, which
@@ -100,7 +102,7 @@ type gobRegexp struct {
 
 // GobEncode implements gob.Encoder.
 func (q Regexp) GobEncode() ([]byte, error) {
-	gobq := gobRegexp{Regexp: q, RegexpString: syntaxutil.RegexpString(q.Regexp)}
+	gobq := gobRegexp{Regexp: q, RegexpString: q.RegexpString()}
 	gobq.Regexp.Regexp = nil // can't be gob-encoded/decoded
 	return json.Marshal(gobq)
 }
@@ -120,9 +122,20 @@ func (q *Regexp) GobDecode(data []byte) error {
 	return nil
 }
 
-// Symbol finds a string that is a symbol.
+// Symbol finds a text atom within an indexed symbol section.
 type Symbol struct {
+	// Expr must be a *Substring or *Regexp.
 	Expr Q
+}
+
+// Validate reports whether the symbol expression is a supported text atom.
+func (s *Symbol) Validate() error {
+	switch s.Expr.(type) {
+	case *Substring, *Regexp:
+		return nil
+	default:
+		return fmt.Errorf("symbol expression must be a substring or regexp, got %T", s.Expr)
+	}
 }
 
 func (s *Symbol) String() string {

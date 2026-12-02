@@ -18,11 +18,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"hash/fnv"
-	"io"
 	"log"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -31,27 +30,29 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/quick"
 	"time"
 
-	"github.com/RoaringBitmap/roaring"
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/grafana/regexp"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/sourcegraph/zoekt/index"
+	"github.com/sourcegraph/zoekt/internal/shardtest"
+	"github.com/sourcegraph/zoekt/internal/testutil"
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/query"
 )
 
 func TestMain(m *testing.M) {
-	flag.Parse()
-	if !testing.Verbose() {
-		log.SetOutput(io.Discard)
-	}
-	os.Exit(m.Run())
+	testutil.Main(m)
 }
 
 type crashSearcher struct{}
@@ -72,14 +73,194 @@ func (s *crashSearcher) Close() {}
 
 func (s *crashSearcher) String() string { return "crashSearcher" }
 
+type recordingScheduler struct {
+	classes []zoekt.SchedulingClass
+}
+
+func (s *recordingScheduler) Acquire(_ context.Context, class zoekt.SchedulingClass) (*process, error) {
+	s.classes = append(s.classes, class)
+	return &process{releaseFunc: func() {}}, nil
+}
+
+func TestSearchSchedulingClass(t *testing.T) {
+	sched := &recordingScheduler{}
+	ss := newShardedSearcher(1)
+	ss.sched = sched
+	opts := &zoekt.SearchOptions{SchedulingClass: zoekt.SchedulingClassBatch}
+	q := &query.Const{Value: true}
+
+	if _, err := ss.Search(context.Background(), q, nil); err != nil {
+		t.Fatalf("Search with default options: %v", err)
+	}
+	if _, err := ss.Search(context.Background(), q, opts); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if err := ss.StreamSearch(context.Background(), q, opts, zoekt.SenderFunc(func(*zoekt.SearchResult) {})); err != nil {
+		t.Fatalf("StreamSearch: %v", err)
+	}
+
+	want := []zoekt.SchedulingClass{
+		zoekt.SchedulingClassInteractive,
+		zoekt.SchedulingClassBatch,
+		zoekt.SchedulingClassBatch,
+	}
+	if diff := cmp.Diff(want, sched.classes); diff != "" {
+		t.Fatalf("scheduling classes mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestSearchHealthCheckSkipsScheduler(t *testing.T) {
+	ss := newShardedSearcher(1)
+	proc, err := ss.sched.Acquire(context.Background(), zoekt.SchedulingClassInteractive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Release()
+
+	ctx, cancel := context.WithTimeout(WithHealthCheck(context.Background()), time.Second)
+	defer cancel()
+	if _, err := ss.Search(ctx, &query.Const{Value: true}, nil); err != nil {
+		t.Fatalf("health check Search with every slot taken: %v", err)
+	}
+}
+
+func TestSearchShedding(t *testing.T) {
+	q := &query.Substring{Pattern: "foo"}
+	interactive := zoekt.SchedulingClassInteractive
+	batch := zoekt.SchedulingClassBatch
+
+	// saturated returns a searcher whose interactive and batch slots are
+	// held, and a func to release them.
+	saturated := func(t *testing.T) (*shardedSearcher, func()) {
+		ss := newShardedSearcher(1)
+		ss.ranked.Store([]*rankedShard{{Searcher: &deadlineSearcher{}}})
+		var procs []*process
+		for _, class := range []zoekt.SchedulingClass{interactive, batch} {
+			proc, err := ss.sched.Acquire(context.Background(), class)
+			if err != nil {
+				t.Fatal(err)
+			}
+			procs = append(procs, proc)
+		}
+		return ss, func() {
+			for _, p := range procs {
+				p.Release()
+			}
+		}
+	}
+
+	cases := []struct {
+		name      string
+		queueWait time.Duration
+		opts      zoekt.SearchOptions
+	}{
+		{"MaxWallTime bounds wait", 0, zoekt.SearchOptions{MaxWallTime: 50 * time.Millisecond}},
+		{"queuewait bounds wait", 50 * time.Millisecond, zoekt.SearchOptions{}},
+		{"queuewait shorter than MaxWallTime", 50 * time.Millisecond, zoekt.SearchOptions{MaxWallTime: time.Hour}},
+		{"batch", 50 * time.Millisecond, zoekt.SearchOptions{SchedulingClass: batch}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ss, release := saturated(t)
+			ss.queueWait = tc.queueWait
+
+			// The client would wait much longer than the admission deadline.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			if _, err := ss.Search(ctx, q, &tc.opts); !errors.Is(err, zoekt.ErrOverloaded) {
+				t.Errorf("Search: got %v, want ErrOverloaded", err)
+			}
+			if err := ss.StreamSearch(ctx, q, &tc.opts, zoekt.SenderFunc(func(*zoekt.SearchResult) {})); !errors.Is(err, zoekt.ErrOverloaded) {
+				t.Errorf("StreamSearch: got %v, want ErrOverloaded", err)
+			}
+
+			// Rejected searches must not hold on to scheduler capacity.
+			release()
+			if _, err := ss.Search(context.Background(), q, &tc.opts); err != nil {
+				t.Errorf("Search after release: %v", err)
+			}
+		})
+	}
+
+	t.Run("List is not shed", func(t *testing.T) {
+		ss, release := saturated(t)
+		defer release()
+		ss.queueWait = time.Millisecond
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		if _, err := ss.List(ctx, q, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("List: got %v, want context.DeadlineExceeded", err)
+		}
+	})
+}
+
+func TestMaxWallTimeIncludesQueueWait(t *testing.T) {
+	shard := &deadlineSearcher{}
+	ss := newShardedSearcher(1)
+	ss.ranked.Store([]*rankedShard{{Searcher: shard}})
+
+	holder, err := ss.sched.Acquire(context.Background(), zoekt.SchedulingClassInteractive)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const maxWallTime = time.Minute
+	const wait = 100 * time.Millisecond
+	arrived := time.Now()
+	go func() {
+		time.Sleep(wait)
+		holder.Release()
+	}()
+
+	if _, err := ss.Search(context.Background(), &query.Substring{Pattern: "foo"}, &zoekt.SearchOptions{MaxWallTime: maxWallTime}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The search queued for at least wait. If its budget started at admission
+	// the shard deadline would be at least arrived+maxWallTime+wait.
+	if latest := arrived.Add(maxWallTime + wait/2); shard.deadline.IsZero() || shard.deadline.After(latest) {
+		t.Fatalf("shard searched with deadline %v, want at most %v", shard.deadline, latest)
+	}
+}
+
+// deadlineSearcher records the context deadline of its last search and of its
+// last list.
+type deadlineSearcher struct {
+	deadline     time.Time
+	listDeadline time.Time
+}
+
+func (s *deadlineSearcher) Search(ctx context.Context, _ query.Q, _ *zoekt.SearchOptions) (*zoekt.SearchResult, error) {
+	s.deadline, _ = ctx.Deadline()
+	return &zoekt.SearchResult{}, nil
+}
+
+func (s *deadlineSearcher) List(ctx context.Context, _ query.Q, _ *zoekt.ListOptions) (*zoekt.RepoList, error) {
+	s.listDeadline, _ = ctx.Deadline()
+	return &zoekt.RepoList{}, nil
+}
+
+func (s *deadlineSearcher) Close() {}
+
+func (s *deadlineSearcher) String() string { return "deadlineSearcher" }
+
 func TestCrashResilience(t *testing.T) {
 	out := &bytes.Buffer{}
 	oldOut := log.Writer()
 	log.SetOutput(out)
 	defer log.SetOutput(oldOut)
 
+	oldShardRecoveryLogger := shardRecoveryLogger
+	shardRecoveryLogger = func() *slog.Logger { return slog.New(slog.DiscardHandler) }
+	defer func() { shardRecoveryLogger = oldShardRecoveryLogger }()
+
 	ss := newShardedSearcher(2)
 	ss.ranked.Store([]*rankedShard{{Searcher: &crashSearcher{}}})
+	if ss.Ready() {
+		t.Fatal("new sharded searcher is ready before its initial load")
+	}
 
 	var wantCrashes int
 	test := func(t *testing.T) {
@@ -87,7 +268,7 @@ func TestCrashResilience(t *testing.T) {
 		opts := &zoekt.SearchOptions{}
 		if res, err := ss.Search(context.Background(), q, opts); err != nil {
 			t.Fatalf("Search: %v", err)
-		} else if res.Stats.Crashes != wantCrashes {
+		} else if res.Crashes != wantCrashes {
 			t.Errorf("got stats %#v, want crashes = %d", res.Stats, wantCrashes)
 		}
 
@@ -105,6 +286,9 @@ func TestCrashResilience(t *testing.T) {
 	// After marking as ready we should only have the crashSearcher
 	// contributing.
 	ss.markReady()
+	if !ss.Ready() {
+		t.Fatal("sharded searcher is not ready after its initial load")
+	}
 	wantCrashes = 1
 	t.Run("ready", test)
 }
@@ -200,6 +384,45 @@ func TestOrderByShard(t *testing.T) {
 	}
 }
 
+// TestTotalMaxMatchCountReportsSkippedShards checks that shards abandoned
+// after TotalMaxMatchCount is reached are reported in ShardsSkipped, so a
+// client can tell the results are incomplete.
+func TestTotalMaxMatchCountReportsSkippedShards(t *testing.T) {
+	ss := newShardedSearcher(1)
+
+	// Each rankSearcher returns exactly one file, so every shard is either
+	// searched (one file) or skipped.
+	n := 10 * runtime.GOMAXPROCS(0)
+	shards := map[string]zoekt.Searcher{}
+	for i := range n {
+		shards[fmt.Sprintf("shard%d", i)] = &rankSearcher{rank: uint16(i)}
+	}
+	ss.replace(shards)
+	ss.markReady()
+
+	q := &query.Substring{Pattern: "bla"}
+	opts := &zoekt.SearchOptions{TotalMaxMatchCount: 3}
+
+	t.Run("Search", func(t *testing.T) {
+		res, err := ss.Search(context.Background(), q, opts)
+		require.NoError(t, err)
+		require.Less(t, len(res.Files), n, "TotalMaxMatchCount did not stop the search early")
+		assert.Equal(t, n, len(res.Files)+res.ShardsSkipped, "files=%d skipped=%d", len(res.Files), res.ShardsSkipped)
+	})
+
+	t.Run("StreamSearch", func(t *testing.T) {
+		var files int
+		var stats zoekt.Stats
+		err := ss.StreamSearch(context.Background(), q, opts, zoekt.SenderFunc(func(sr *zoekt.SearchResult) {
+			files += len(sr.Files)
+			stats.Add(sr.Stats)
+		}))
+		require.NoError(t, err)
+		require.Less(t, files, n, "TotalMaxMatchCount did not stop the search early")
+		assert.Equal(t, n, files+stats.ShardsSkipped, "files=%d skipped=%d", files, stats.ShardsSkipped)
+	})
+}
+
 func TestShardedSearcher_Ranking(t *testing.T) {
 	ss := newShardedSearcher(1)
 
@@ -210,8 +433,8 @@ func TestShardedSearcher_Ranking(t *testing.T) {
 			"public":   "1",
 			"priority": strconv.FormatFloat(priority, 'f', 2, 64),
 		}
-		b := testShardBuilder(t, r, docs...)
-		shard := searcherForTest(t, b)
+		b := shardtest.Builder(t, r, docs...)
+		shard := shardtest.Searcher(t, b)
 		ss.replace(map[string]zoekt.Searcher{
 			fmt.Sprintf("key-%d", nextShardNum): shard,
 		})
@@ -252,8 +475,8 @@ func TestShardedSearcher_DocumentRanking(t *testing.T) {
 			"public": "1",
 		}
 		r.Rank = rank
-		b := testShardBuilder(t, r, docs...)
-		shard := searcherForTest(t, b)
+		b := shardtest.Builder(t, r, docs...)
+		shard := shardtest.Searcher(t, b)
 		ss.replace(map[string]zoekt.Searcher{
 			fmt.Sprintf("key-%d", nextShardNum): shard,
 		})
@@ -431,7 +654,7 @@ func TestFilteringShardsByMeta(t *testing.T) {
 		}
 
 		ss.replace(map[string]zoekt.Searcher{
-			shardName: searcherForTest(t, testShardBuilder(t, repo, doc)),
+			shardName: shardtest.Searcher(t, shardtest.Builder(t, repo, doc)),
 		})
 	}
 
@@ -572,25 +795,8 @@ func hash(name string) uint32 {
 	return h.Sum32()
 }
 
-type memSeeker struct {
-	data []byte
-}
-
-func (s *memSeeker) Name() string {
-	return "memseeker"
-}
-
-func (s *memSeeker) Close() {}
-func (s *memSeeker) Read(off, sz uint32) ([]byte, error) {
-	return s.data[off : off+sz], nil
-}
-
-func (s *memSeeker) Size() (uint32, error) {
-	return uint32(len(s.data)), nil
-}
-
 func TestUnloadIndex(t *testing.T) {
-	b := testShardBuilder(t, nil, index.Document{
+	b := shardtest.Builder(t, nil, index.Document{
 		Name:    "filename",
 		Content: []byte("needle needle needle"),
 	})
@@ -600,7 +806,7 @@ func TestUnloadIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	indexBytes := buf.Bytes()
-	indexFile := &memSeeker{indexBytes}
+	indexFile := shardtest.IndexFile(indexBytes)
 	searcher, err := index.NewSearcher(indexFile)
 	if err != nil {
 		t.Fatalf("NewSearcher: %v", err)
@@ -661,10 +867,10 @@ func TestShardedSearcher_List(t *testing.T) {
 	// Test duplicate removal when ListOptions.Minimal is true and false
 	ss := newShardedSearcher(4)
 	ss.replace(map[string]zoekt.Searcher{
-		"1": searcherForTest(t, testShardBuilder(t, repos[0], doc)),
-		"2": searcherForTest(t, testShardBuilder(t, repos[0])),
-		"3": searcherForTest(t, testShardBuilder(t, repos[1], doc)),
-		"4": searcherForTest(t, testShardBuilder(t, repos[1])),
+		"1": shardtest.Searcher(t, shardtest.Builder(t, repos[0], doc)),
+		"2": shardtest.Searcher(t, shardtest.Builder(t, repos[0])),
+		"3": shardtest.Searcher(t, shardtest.Builder(t, repos[1], doc)),
+		"4": shardtest.Searcher(t, shardtest.Builder(t, repos[1])),
 	})
 	ss.markReady()
 
@@ -673,6 +879,7 @@ func TestShardedSearcher_List(t *testing.T) {
 		Documents:                  1,
 		IndexBytes:                 196,
 		ContentBytes:               13,
+		FileContentBytes:           7,
 		NewLinesCount:              1,
 		DefaultBranchNewLinesCount: 1,
 		OtherBranchesNewLinesCount: 1,
@@ -758,7 +965,6 @@ func TestShardedSearcher_List(t *testing.T) {
 			},
 		},
 	} {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -789,35 +995,6 @@ func TestShardedSearcher_List(t *testing.T) {
 	}
 }
 
-func testShardBuilder(t testing.TB, repo *zoekt.Repository, docs ...index.Document) *index.ShardBuilder {
-	b, err := index.NewShardBuilder(repo)
-	if err != nil {
-		t.Fatalf("NewShardBuilder: %v", err)
-	}
-
-	for i, d := range docs {
-		if err := b.Add(d); err != nil {
-			t.Fatalf("Add %d: %v", i, err)
-		}
-	}
-	return b
-}
-
-func searcherForTest(t testing.TB, b *index.ShardBuilder) zoekt.Searcher {
-	var buf bytes.Buffer
-	if err := b.Write(&buf); err != nil {
-		t.Fatal(err)
-	}
-	f := &memSeeker{buf.Bytes()}
-
-	searcher, err := index.NewSearcher(f)
-	if err != nil {
-		t.Fatalf("NewSearcher: %v", err)
-	}
-
-	return searcher
-}
-
 func reposForTest(n int) (result []*zoekt.Repository) {
 	for i := range n {
 		result = append(result, &zoekt.Repository{
@@ -829,7 +1006,7 @@ func reposForTest(n int) (result []*zoekt.Repository) {
 }
 
 func testSearcherForRepo(b testing.TB, r *zoekt.Repository, numFiles int) zoekt.Searcher {
-	builder := testShardBuilder(b, r)
+	builder := shardtest.Builder(b, r)
 
 	if err := builder.Add(index.Document{
 		Name:    fmt.Sprintf("%s/filename-%d.go", r.Name, 0),
@@ -847,7 +1024,7 @@ func testSearcherForRepo(b testing.TB, r *zoekt.Repository, numFiles int) zoekt.
 		}
 	}
 
-	return searcherForTest(b, builder)
+	return shardtest.Searcher(b, builder)
 }
 
 func BenchmarkShardedSearch(b *testing.B) {
@@ -938,8 +1115,8 @@ func TestRawQuerySearch(t *testing.T) {
 	addShard := func(repo string, rawConfig map[string]string, docs ...index.Document) {
 		r := &zoekt.Repository{Name: repo}
 		r.RawConfig = rawConfig
-		b := testShardBuilder(t, r, docs...)
-		shard := searcherForTest(t, b)
+		b := shardtest.Builder(t, r, docs...)
+		shard := shardtest.Searcher(t, b)
 		ss.replace(map[string]zoekt.Searcher{fmt.Sprintf("key-%d", nextShardNum): shard})
 		nextShardNum++
 	}
@@ -1064,6 +1241,77 @@ func TestPrioritySlice(t *testing.T) {
 	}
 }
 
+// prioritySearcher is a shard with one repository of the given priority.
+type prioritySearcher struct {
+	priority float64
+}
+
+func (s *prioritySearcher) repo() zoekt.Repository {
+	return zoekt.Repository{
+		ID:        uint32(s.priority),
+		Name:      fmt.Sprintf("repo%v", s.priority),
+		RawConfig: map[string]string{"priority": strconv.FormatFloat(s.priority, 'f', -1, 64)},
+	}
+}
+
+func (s *prioritySearcher) Search(context.Context, query.Q, *zoekt.SearchOptions) (*zoekt.SearchResult, error) {
+	r := s.repo()
+	return &zoekt.SearchResult{
+		Files: []zoekt.FileMatch{{
+			FileName:           "f",
+			Repository:         r.Name,
+			RepositoryID:       r.ID,
+			RepositoryPriority: s.priority,
+		}},
+		Stats:    zoekt.Stats{MatchCount: 1},
+		RepoURLs: map[string]string{r.Name: ""},
+	}, nil
+}
+
+func (s *prioritySearcher) List(context.Context, query.Q, *zoekt.ListOptions) (*zoekt.RepoList, error) {
+	return &zoekt.RepoList{Repos: []*zoekt.RepoListEntry{{Repository: s.repo()}}}, nil
+}
+
+func (s *prioritySearcher) Close()         {}
+func (s *prioritySearcher) String() string { return fmt.Sprintf("prioritySearcher(%v)", s.priority) }
+
+// MaxPendingPriority promises that no later result has a higher priority, so
+// shards that have not been handed to a worker yet are pending too.
+func TestStreamSearchMaxPendingPriorityCoversUnsearchedShards(t *testing.T) {
+	// With one worker at most two shards are in flight. While a slow client
+	// receives a result, the worker finishes both and more shards wait.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	const n = 50
+	ss := newShardedSearcher(1)
+	shards := map[string]zoekt.Searcher{}
+	for i := 1; i <= n; i++ {
+		shards[fmt.Sprintf("shard%d", i)] = &prioritySearcher{priority: float64(i)}
+	}
+	ss.replace(shards)
+	ss.markReady()
+
+	for run := range 20 {
+		var events []zoekt.Progress
+		err := ss.StreamSearch(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{}, zoekt.SenderFunc(func(sr *zoekt.SearchResult) {
+			if len(sr.Files) > 0 {
+				time.Sleep(100 * time.Microsecond)
+			}
+			events = append(events, sr.Progress)
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, e := range events {
+			for _, later := range events[i+1:] {
+				if later.Priority > e.MaxPendingPriority {
+					t.Fatalf("run %d: event %d has MaxPendingPriority %v, but a later event has priority %v", run, i, e.MaxPendingPriority, later.Priority)
+				}
+			}
+		}
+	}
+}
+
 func TestSendByRepository(t *testing.T) {
 	wantStats := zoekt.Stats{}
 	wantStats.ShardsScanned = 1
@@ -1113,6 +1361,44 @@ func TestSendByRepository(t *testing.T) {
 
 	if err := quick.Check(f, nil); err != nil {
 		t.Error(err)
+	}
+}
+
+// Repositories indexed without an ID all have RepositoryID 0. A compound
+// shard of them must still send each repository's URLs with its files.
+func TestSendByRepositoryWithoutIDs(t *testing.T) {
+	sr := &zoekt.SearchResult{
+		Files: []zoekt.FileMatch{
+			{Repository: "r1", FileName: "a", RepositoryPriority: 2},
+			{Repository: "r2", FileName: "b", RepositoryPriority: 1},
+		},
+		RepoURLs:      map[string]string{"r1": "https://r1/{{.Path}}", "r2": "https://r2/{{.Path}}"},
+		LineFragments: map[string]string{"r1": "#r1-{{.LineNumber}}", "r2": "#r2-{{.LineNumber}}"},
+	}
+
+	var sent []*zoekt.SearchResult
+	sendByRepository(sr, &zoekt.SearchOptions{}, zoekt.SenderFunc(func(r *zoekt.SearchResult) {
+		sent = append(sent, r)
+	}))
+
+	if len(sent) != 2 {
+		t.Fatalf("got %d batches, want one per repository", len(sent))
+	}
+	for _, r := range sent {
+		if len(r.Files) != 1 {
+			t.Fatalf("got a batch with %d files, want 1", len(r.Files))
+		}
+		if got, want := r.Priority, r.Files[0].RepositoryPriority; got != want {
+			t.Errorf("%s: batch priority %v, want %v", r.Files[0].Repository, got, want)
+		}
+		for _, f := range r.Files {
+			if got, want := r.RepoURLs[f.Repository], sr.RepoURLs[f.Repository]; got != want {
+				t.Errorf("%s: RepoURLs has %q, want %q", f.Repository, got, want)
+			}
+			if got, want := r.LineFragments[f.Repository], sr.LineFragments[f.Repository]; got != want {
+				t.Errorf("%s: LineFragments has %q, want %q", f.Repository, got, want)
+			}
+		}
 	}
 }
 
@@ -1170,7 +1456,7 @@ func TestFileBasedSearch(t *testing.T) {
 	// -----------0123456789012345678901234567890123456789
 	c2 := []byte("In Dutch, ananas means pineapple")
 	// -----------0123456789012345678901234567890123456789
-	b := testShardBuilder(t, nil,
+	b := shardtest.Builder(t, nil,
 		index.Document{Name: "f1", Content: c1},
 		index.Document{Name: "f2", Content: c2},
 	)
@@ -1206,7 +1492,7 @@ func TestWordBoundaryRanking(t *testing.T) {
 		{"StreamSearch", testShardedStreamSearch},
 	}
 
-	b := testShardBuilder(t, nil,
+	b := shardtest.Builder(t, nil,
 		index.Document{Name: "f1", Content: []byte("xbytex xbytex")},
 		index.Document{Name: "f2", Content: []byte("xbytex\nbytex\nbyte bla")},
 		// -----------------------------------------0123456 789012 34567890
@@ -1246,7 +1532,7 @@ func TestAtomCountScore(t *testing.T) {
 		{"StreamSearch", testShardedStreamSearch},
 	}
 
-	b := testShardBuilder(t,
+	b := shardtest.Builder(t,
 		&zoekt.Repository{
 			Branches: []zoekt.RepositoryBranch{
 				{Name: "branches", Version: "v1"},
@@ -1280,14 +1566,14 @@ func TestAtomCountScore(t *testing.T) {
 }
 
 func TestUseBM25Scoring(t *testing.T) {
-	b := testShardBuilder(t,
+	b := shardtest.Builder(t,
 		&zoekt.Repository{},
 		index.Document{Name: "f1", Content: []byte("one two two three")},
 		index.Document{Name: "f2", Content: []byte("one two one two")},
 		index.Document{Name: "f3", Content: []byte("one three three three")})
 
 	ss := newShardedSearcher(1)
-	searcher := searcherForTest(t, b)
+	searcher := shardtest.Searcher(t, b)
 	ss.replace(map[string]zoekt.Searcher{"r1": searcher})
 
 	q := query.NewOr(
@@ -1316,7 +1602,7 @@ func TestUseBM25Scoring(t *testing.T) {
 
 func testShardedStreamSearch(t *testing.T, q query.Q, ib *index.ShardBuilder, useDocumentRanks bool) []zoekt.FileMatch {
 	ss := newShardedSearcher(1)
-	searcher := searcherForTest(t, ib)
+	searcher := shardtest.Searcher(t, ib)
 	ss.replace(map[string]zoekt.Searcher{"r1": searcher})
 
 	var files []zoekt.FileMatch
@@ -1334,9 +1620,42 @@ func testShardedStreamSearch(t *testing.T, q query.Q, ib *index.ShardBuilder, us
 	return files
 }
 
+func TestStreamSearchTimeToFirstResultMetric(t *testing.T) {
+	b := shardtest.Builder(t,
+		&zoekt.Repository{},
+		index.Document{Name: "file", Content: []byte("needle")})
+
+	sampleCount := func() uint64 {
+		m := &dto.Metric{}
+		if err := metricSearchTimeToFirstResult.Write(m); err != nil {
+			t.Fatal(err)
+		}
+		return m.GetHistogram().GetSampleCount()
+	}
+
+	before := sampleCount()
+	files := testShardedStreamSearch(t, &query.Substring{Pattern: "needle"}, b, false)
+	if len(files) != 1 {
+		t.Fatalf("got %d files, want 1", len(files))
+	}
+	if got := sampleCount(); got != before+1 {
+		t.Fatalf("sample count after matching search is %d, want %d", got, before+1)
+	}
+
+	testShardedStreamSearch(t, &query.Substring{Pattern: "missing"}, b, false)
+	if got := sampleCount(); got != before+2 {
+		t.Fatalf("sample count after search without matches is %d, want %d", got, before+2)
+	}
+
+	testShardedStreamSearch(t, &query.Substring{Pattern: "needle"}, b, true)
+	if got := sampleCount(); got != before+3 {
+		t.Fatalf("sample count after buffered search is %d, want %d", got, before+3)
+	}
+}
+
 func testShardedSearch(t *testing.T, q query.Q, ib *index.ShardBuilder, useDocumentRanks bool) []zoekt.FileMatch {
 	ss := newShardedSearcher(1)
-	searcher := searcherForTest(t, ib)
+	searcher := shardtest.Searcher(t, ib)
 	ss.replace(map[string]zoekt.Searcher{"r1": searcher})
 
 	opts := zoekt.SearchOptions{}
@@ -1390,49 +1709,181 @@ func TestNewDirectorySearcher_empty(t *testing.T) {
 		}
 		t.Cleanup(ss.Close)
 
-		deadline := testDeadline(t, 10*time.Second)
-
 		// Wait for scanning of directory to be done. We should be returning
 		// non-zero crashes until then.
-		waitForPredicate(deadline, 10*time.Millisecond, func() bool {
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			res, err := ss.Search(ctx, &query.Const{Value: true}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return res.Stats.Crashes == 0
-		})
+			require.NoError(c, err)
+			assert.Zero(c, res.Crashes)
+		}, 10*time.Second, 10*time.Millisecond)
 
 		test(t, ss)
 	})
 }
 
-// testDeadline returns the deadline for t, but ensures it is no longer than
-// maxTimeout away.
-func testDeadline(t *testing.T, maxTimeout time.Duration) time.Time {
-	deadline := time.Now().Add(maxTimeout)
-	if d, ok := t.Deadline(); ok && d.Before(deadline) {
-		// give 1s for us to do a final test run
-		deadline = d.Add(-time.Second)
+func TestDirectorySearcherOptionsIndexFileOpener(t *testing.T) {
+	dir := t.TempDir()
+	writeShard := func(name string, repositoryID uint32) {
+		t.Helper()
+		builder := shardtest.Builder(t, &zoekt.Repository{
+			ID:   repositoryID,
+			Name: name,
+		}, index.Document{
+			Name:    "file.txt",
+			Content: []byte("content"),
+		})
+		var contents bytes.Buffer
+		if err := builder.Write(&contents); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(
+			filepath.Join(dir, name+".zoekt"),
+			contents.Bytes(),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
 	}
-	return deadline
+
+	writeShard("initial", 1)
+	var opens atomic.Int32
+	searcher, err := NewDirectorySearcherWithOptions(dir, DirectorySearcherOptions{
+		IndexFileOpener: func(file *os.File) (index.IndexFile, error) {
+			opens.Add(1)
+			return index.NewIndexFile(file)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(searcher.Close)
+	if got := opens.Load(); got != 1 {
+		t.Fatalf("initial shard opens = %d, want 1", got)
+	}
+
+	writeShard("added", 2)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, int32(2), opens.Load(), "shard opens after watcher reload")
+	}, 10*time.Second, 10*time.Millisecond)
 }
 
-func waitForPredicate(deadline time.Time, tick time.Duration, pred func() bool) bool {
-	for time.Now().Before(deadline) {
-		if pred() {
-			return true
-		}
+// countingSearcher records how many times the sharded searcher dispatched a
+// search to the wrapped shard.
+type countingSearcher struct {
+	zoekt.Searcher
+	searches *atomic.Int64
+}
 
-		time.Sleep(tick)
+func (s *countingSearcher) Search(ctx context.Context, q query.Q, opts *zoekt.SearchOptions) (*zoekt.SearchResult, error) {
+	s.searches.Add(1)
+	return s.Searcher.Search(ctx, q, opts)
+}
+
+// TestSelectRepoSetUsesEveryRepoFilter checks that shard pruning applies every
+// repository filter of an And, not only the first one. A broad filter such as
+// archived:false placed before a narrow repo id filter must not cause every
+// shard to be searched.
+func TestSelectRepoSetUsesEveryRepoFilter(t *testing.T) {
+	const n = 200
+	const target = 42
+
+	shards := make([]*rankedShard, 0, n)
+	names := make([]string, 0, n)
+	for i := 1; i <= n; i++ {
+		name := fmt.Sprintf("repo%03d", i)
+		names = append(names, name)
+		shards = append(shards, &rankedShard{repos: []*zoekt.Repository{{
+			ID:   uint32(i),
+			Name: name,
+			Metadata: map[string]string{
+				"archived":   "false",
+				"project_id": strconv.Itoa(i),
+			},
+		}}})
 	}
 
-	return pred()
+	sub := &query.Substring{Pattern: "needle"}
+	archived := &query.Meta{Field: "archived", Value: regexp.MustCompile("^false$")}
+	project := &query.Meta{Field: "project_id", Value: regexp.MustCompile(fmt.Sprintf("^(%d)$", target))}
+	repoIDs := query.NewRepoIDs(target)
+	repoRegexp := &query.Repo{Regexp: regexp.MustCompile("^repo")}
+	allRepos := query.NewRepoSet(names...)
+	head := &query.BranchesRepos{List: []query.BranchRepos{{Branch: "HEAD", Repos: roaring.BitmapOf(target)}}}
+
+	cases := []struct {
+		name string
+		q    query.Q
+		want query.Q
+	}{{
+		name: "meta before repo ids",
+		q:    query.NewAnd(sub, archived, repoIDs),
+		want: sub,
+	}, {
+		name: "two meta filters",
+		q:    query.NewAnd(archived, project, sub),
+		want: sub,
+	}, {
+		name: "repo regexp before repo ids",
+		q:    query.NewAnd(repoRegexp, repoIDs, sub),
+		want: sub,
+	}, {
+		name: "reposet before branches repos",
+		q:    query.NewAnd(allRepos, head, sub),
+		want: query.NewAnd(&query.Branch{Pattern: "HEAD", Exact: true}, sub),
+	}, {
+		name: "meta before branches repos",
+		q:    query.NewAnd(archived, head, sub),
+		want: query.NewAnd(&query.Branch{Pattern: "HEAD", Exact: true}, sub),
+	}, {
+		name: "repo ids before meta",
+		q:    query.NewAnd(repoIDs, archived, sub),
+		want: sub,
+	}}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotQ := selectRepoSet(shards, tc.q)
+			if len(got) != 1 || got[0].repos[0].ID != target {
+				t.Fatalf("%s: selected %d shards, want only the shard of repo %d", tc.q, len(got), target)
+			}
+			if gotQ.String() != tc.want.String() {
+				t.Fatalf("%s: got query %s, want %s", tc.q, gotQ, tc.want)
+			}
+		})
+	}
+
+	// The same through Search: only the matching shard is searched.
+	ss := newShardedSearcher(1)
+	var searches atomic.Int64
+	doc := index.Document{Name: "f.go", Content: []byte("needle")}
+	for i := 1; i <= n; i++ {
+		repo := &zoekt.Repository{
+			ID:       uint32(i),
+			Name:     fmt.Sprintf("repo%03d", i),
+			Metadata: map[string]string{"archived": "false"},
+		}
+		shard := shardtest.Searcher(t, shardtest.Builder(t, repo, doc))
+		ss.replace(map[string]zoekt.Searcher{
+			fmt.Sprintf("shard%d", i): &countingSearcher{Searcher: shard, searches: &searches},
+		})
+	}
+
+	res, err := ss.Search(context.Background(), query.NewAnd(sub, archived, repoIDs), &zoekt.SearchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Files) != 1 || res.Files[0].RepositoryID != target {
+		t.Fatalf("got %d files, want 1 from repo %d", len(res.Files), target)
+	}
+	if got := searches.Load(); got != 1 {
+		t.Fatalf("searched %d of %d shards, want 1", got, n)
+	}
 }
 
 func writeTestShard(t *testing.T, path string, repo *zoekt.Repository, docs ...index.Document) {
 	t.Helper()
 	var buf bytes.Buffer
-	if err := testShardBuilder(t, repo, docs...).Write(&buf); err != nil {
+	if err := shardtest.Builder(t, repo, docs...).Write(&buf); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {

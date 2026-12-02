@@ -17,15 +17,12 @@ package query
 import (
 	"bytes"
 	"fmt"
-	"log"
 	"regexp/syntax"
 
 	"github.com/grafana/regexp"
 
 	"github.com/sourcegraph/zoekt/languages"
 )
-
-var _ = log.Printf
 
 // parseStringLiteral parses a string literal, consumes the starting
 // quote too.
@@ -68,8 +65,60 @@ func (o *orOperator) String() string {
 	return "orOp"
 }
 
+// caseScopeQ is a parse-time wrapper used to prevent case directives from an
+// outer expression list from overriding an explicitly scoped inner `case:`.
+type caseScopeQ struct {
+	Child Q
+}
+
+func (c *caseScopeQ) String() string {
+	return c.Child.String()
+}
+
+func stripCaseScopesList(qs []Q) []Q {
+	stripped := make([]Q, len(qs))
+	for i, q := range qs {
+		stripped[i] = stripCaseScopes(q)
+	}
+	return stripped
+}
+
+func stripCaseScopes(q Q) Q {
+	switch s := q.(type) {
+	case *And:
+		return &And{Children: stripCaseScopesList(s.Children)}
+	case *Or:
+		return &Or{Children: stripCaseScopesList(s.Children)}
+	case *Not:
+		return &Not{Child: stripCaseScopes(s.Child)}
+	case *Type:
+		return &Type{Type: s.Type, Child: stripCaseScopes(s.Child)}
+	case *Boost:
+		return &Boost{Boost: s.Boost, Child: stripCaseScopes(s.Child)}
+	case *caseScopeQ:
+		return stripCaseScopes(s.Child)
+	default:
+		return q
+	}
+}
+
+// isSpace matches the separators that end a token in nextToken.
 func isSpace(c byte) bool {
-	return c == ' ' || c == '\t'
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+func startsQuerySyntax(in []byte) bool {
+	// Skip grouping and negation tokens before the first atom.
+	for len(in) > 0 && (in[0] == '(' || in[0] == '-') {
+		in = in[1:]
+	}
+
+	for pref := range prefixes {
+		if bytes.HasPrefix(in, []byte(pref)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Parse parses a string into a query.
@@ -89,6 +138,8 @@ func Parse(qStr string) (Q, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	q = stripCaseScopes(q)
 
 	return Simplify(q), nil
 }
@@ -227,6 +278,13 @@ func parseExpr(in []byte) (Q, int, error) {
 		if subQ == nil {
 			return nil, 0, fmt.Errorf("query: '-' operator needs an argument")
 		}
+		// case: and type: apply to the list they are in, and parseExprList
+		// takes them out of it. A negated one would stay in the query, where
+		// QToProto panics on it and shards reject it.
+		switch subQ.(type) {
+		case *caseQ, *Type:
+			return nil, 0, fmt.Errorf("query: '-' operator cannot negate %q", bytes.TrimSpace(b[:n]))
+		}
 		b = b[n:]
 		expr = &Not{subQ}
 
@@ -279,7 +337,9 @@ func RegexpQuery(text string, content, file bool) (Q, error) {
 
 	r = OptimizeRegexp(r, regexpFlags)
 
-	if r.Op == syntax.OpLiteral {
+	// A case-folded literal such as (?i)foo stays a Regexp: Substring has no
+	// way to carry the fold flag, and the parser stores the literal as FOO.
+	if r.Op == syntax.OpLiteral && r.Flags&syntax.FoldCase == 0 {
 		expr = &Substring{
 			Pattern:  string(r.Rune),
 			FileName: file,
@@ -354,12 +414,14 @@ func parseExprList(in []byte) ([]Q, int, error) {
 	}
 
 	setCase := "auto"
+	hasCaseScope := false
 	newQS := qs[:0]
 	typeT := uint8(100)
 	for _, q := range qs {
 		switch s := q.(type) {
 		case *caseQ:
 			setCase = s.Flavor
+			hasCaseScope = true
 		case *Type:
 			if s.Type < typeT {
 				typeT = s.Type
@@ -375,8 +437,25 @@ func parseExprList(in []byte) ([]Q, int, error) {
 		return q
 	})
 	if typeT != 100 {
-		qs = []Q{&Type{Type: typeT, Child: NewAnd(qs...)}}
+		typedQ, err := parseOperators(qs)
+		if err != nil {
+			return nil, 0, err
+		}
+		qs = []Q{&Type{Type: typeT, Child: typedQ}}
 	}
+
+	if hasCaseScope {
+		scoped := make([]Q, 0, len(qs))
+		for _, q := range qs {
+			if _, isOrOperator := q.(*orOperator); isOrOperator {
+				scoped = append(scoped, q)
+				continue
+			}
+			scoped = append(scoped, &caseScopeQ{Child: q})
+		}
+		qs = scoped
+	}
+
 	return qs, len(in) - len(b), nil
 }
 
@@ -507,6 +586,13 @@ func nextToken(in []byte) (*token, error) {
 			Input: in[:1],
 		}, nil
 	}
+	if left[0] == '(' && startsQuerySyntax(left[1:]) {
+		return &token{
+			Type:  tokParenOpen,
+			Text:  []byte{'('},
+			Input: in[:1],
+		}, nil
+	}
 
 	foundSpace := false
 
@@ -547,7 +633,7 @@ loop:
 			cur.Text = append(cur.Text, '\\', c)
 			left = left[1:]
 
-		case ' ', '\n', '\t':
+		case ' ', '\n', '\t', '\r':
 			if parenCount > 0 {
 				foundSpace = true
 			}

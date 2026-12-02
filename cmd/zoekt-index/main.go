@@ -28,16 +28,21 @@ import (
 	"go.uber.org/automaxprocs/maxprocs"
 
 	"github.com/sourcegraph/zoekt/cmd"
+	"github.com/sourcegraph/zoekt/ignore"
 	"github.com/sourcegraph/zoekt/index"
+	"github.com/sourcegraph/zoekt/internal/tenant"
 )
 
 type fileInfo struct {
-	name string
-	size int64
+	name      string
+	size      int64
+	isSymlink bool
 }
 
 type fileAggregator struct {
 	ignoreDirs map[string]struct{}
+	ignore     *ignore.Matcher
+	root       string
 	sizeMax    int64
 	sink       chan fileInfo
 }
@@ -53,9 +58,26 @@ func (a *fileAggregator) add(path string, info os.FileInfo, err error) error {
 			return filepath.SkipDir
 		}
 	}
+	if path != a.root {
+		rel, err := filepath.Rel(a.root, path)
+		if err != nil {
+			return err
+		}
+		if a.ignore.Match(filepath.ToSlash(rel)) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+	}
 
-	if info.Mode().IsRegular() {
-		a.sink <- fileInfo{path, info.Size()}
+	mode := info.Mode()
+	if mode.IsRegular() || mode&os.ModeSymlink != 0 {
+		a.sink <- fileInfo{
+			name:      path,
+			size:      info.Size(),
+			isSymlink: mode&os.ModeSymlink != 0,
+		}
 	}
 	return nil
 }
@@ -90,8 +112,8 @@ func main() {
 
 	ignoreDirMap := map[string]struct{}{}
 	if *ignoreDirs != "" {
-		dirs := strings.Split(*ignoreDirs, ",")
-		for _, d := range dirs {
+		dirs := strings.SplitSeq(*ignoreDirs, ",")
+		for d := range dirs {
 			d = strings.TrimSpace(d)
 			if d != "" {
 				ignoreDirMap[d] = struct{}{}
@@ -110,6 +132,10 @@ func main() {
 		}
 	}
 
+	if err := checkDuplicateShardPrefixes(flag.Args(), *opts); err != nil {
+		log.Fatal(err)
+	}
+
 	for _, arg := range flag.Args() {
 		opts.RepositoryDescription.Source = arg
 		if err := indexArg(arg, *opts, ignoreDirMap); err != nil {
@@ -118,24 +144,73 @@ func main() {
 	}
 }
 
+func checkDuplicateShardPrefixes(args []string, opts index.Options) error {
+	seen := make(map[string]string, len(args))
+	for _, arg := range args {
+		prefix, err := shardPrefix(arg, opts)
+		if err != nil {
+			return err
+		}
+		if previous, ok := seen[prefix]; ok {
+			return fmt.Errorf("cannot index %q and %q in one invocation: both use shard prefix %q, so the latter would overwrite the former", previous, arg, prefix)
+		}
+		seen[prefix] = arg
+	}
+	return nil
+}
+
+func shardPrefix(arg string, opts index.Options) (string, error) {
+	if opts.ShardPrefixOverride != "" {
+		return opts.ShardPrefixOverride, nil
+	}
+	if tenant.UseIDBasedShardNames() {
+		return fmt.Sprintf("%09d_%09d", opts.RepositoryDescription.TenantID, opts.RepositoryDescription.ID), nil
+	}
+	if opts.RepositoryDescription.Name != "" {
+		return opts.RepositoryDescription.Name, nil
+	}
+
+	dir, err := filepath.Abs(filepath.Clean(arg))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Base(dir), nil
+}
+
 func indexArg(arg string, opts index.Options, ignore map[string]struct{}) error {
 	dir, err := filepath.Abs(filepath.Clean(arg))
 	if err != nil {
 		return err
 	}
-
-	opts.RepositoryDescription.Name = filepath.Base(dir)
+	if opts.RepositoryDescription.Name == "" {
+		opts.RepositoryDescription.Name = filepath.Base(dir)
+	}
+	// filepath.Walk does not follow a symlinked root, so resolve it here.
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return err
+	}
+	ignoreMatcher, err := newIgnoreMatcher(dir)
+	if err != nil {
+		return err
+	}
 	builder, err := index.NewBuilder(opts)
 	if err != nil {
 		return err
 	}
-	// we don't need to check error, since we either already have an error, or
-	// we returning the first call to builder.Finish.
-	defer builder.Finish() // nolint:errcheck
+	// Only Finish after all input has been read. On an input error, discard
+	// staged shards instead of publishing an incomplete repository.
+	defer builder.Abort()
+
+	branches := make([]string, 0, len(opts.RepositoryDescription.Branches))
+	for _, branch := range opts.RepositoryDescription.Branches {
+		branches = append(branches, branch.Name)
+	}
 
 	comm := make(chan fileInfo, 100)
 	agg := fileAggregator{
 		ignoreDirs: ignore,
+		ignore:     ignoreMatcher,
+		root:       dir,
 		sink:       comm,
 		sizeMax:    int64(opts.SizeMax),
 	}
@@ -148,25 +223,92 @@ func indexArg(arg string, opts index.Options, ignore map[string]struct{}) error 
 	}()
 
 	for f := range comm {
-		displayName := strings.TrimPrefix(f.name, dir+"/")
-		if f.size > int64(opts.SizeMax) && !opts.IgnoreSizeMax(displayName) {
+		displayName, err := filepath.Rel(dir, f.name)
+		if err != nil {
+			return err
+		}
+		displayName = filepath.ToSlash(displayName)
+		if opts.SkipTooLarge(displayName, f.size) {
 			if err := builder.Add(index.Document{
 				Name:       displayName,
+				Branches:   branches,
 				SkipReason: index.SkipReasonTooLarge,
 			}); err != nil {
 				return err
 			}
 			continue
 		}
-		content, err := os.ReadFile(f.name)
-		if err != nil {
-			return err
+		var content []byte
+		if f.isSymlink {
+			target, err := os.Readlink(f.name)
+			if err != nil {
+				return err
+			}
+			content = []byte(target)
+		} else {
+			var err error
+			content, err = os.ReadFile(f.name)
+			if err != nil {
+				return err
+			}
 		}
 
-		if err := builder.AddFile(displayName, content); err != nil {
+		if err := builder.Add(index.Document{
+			Name:     displayName,
+			Content:  content,
+			Branches: branches,
+		}); err != nil {
 			return err
 		}
 	}
 
 	return builder.Finish()
+}
+
+func newIgnoreMatcher(root string) (*ignore.Matcher, error) {
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
+		return nil, err
+	}
+	if !rootInfo.IsDir() {
+		return &ignore.Matcher{}, nil
+	}
+
+	sourcegraphDir := filepath.Join(root, ".sourcegraph")
+	info, err := os.Lstat(sourcegraphDir)
+	if os.IsNotExist(err) {
+		return &ignore.Matcher{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Do not resolve a symlinked .sourcegraph directory.
+	if !info.IsDir() {
+		return &ignore.Matcher{}, nil
+	}
+
+	ignorePath := filepath.Join(root, ignore.IgnoreFile)
+	info, err = os.Lstat(ignorePath)
+	if os.IsNotExist(err) {
+		return &ignore.Matcher{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Ignore files must be regular files; in particular, do not follow symlinks.
+	if !info.Mode().IsRegular() {
+		return &ignore.Matcher{}, nil
+	}
+
+	f, err := os.Open(ignorePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	matcher, err := ignore.ParseIgnoreFile(f)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", ignorePath, err)
+	}
+	return matcher, nil
 }

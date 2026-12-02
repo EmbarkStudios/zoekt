@@ -1,17 +1,19 @@
 package tracer
 
 import (
-	"log"
+	"fmt"
+	"log/slog"
 	"reflect"
 
 	"github.com/opentracing/opentracing-go"
-	sglog "github.com/sourcegraph/log"
 	"github.com/uber/jaeger-client-go"
 	jaegercfg "github.com/uber/jaeger-client-go/config"
 	jaegermetrics "github.com/uber/jaeger-lib/metrics"
+
+	"github.com/sourcegraph/zoekt/internal/logging"
 )
 
-func configureJaeger(resource sglog.Resource) (opentracing.Tracer, error) {
+func configureJaeger(resource logging.Resource) (opentracing.Tracer, error) {
 	cfg, err := jaegercfg.FromEnv()
 	cfg.ServiceName = resource.Name
 	if err != nil {
@@ -42,10 +44,10 @@ func configureJaeger(resource sglog.Resource) (opentracing.Tracer, error) {
 type jaegerLogger struct{}
 
 func (l *jaegerLogger) Error(msg string) {
-	log.Printf("ERROR: %s", msg)
+	slog.Error(msg)
 }
 
 // Infof logs a message at info priority
 func (l *jaegerLogger) Infof(msg string, args ...any) {
-	log.Printf(msg, args...)
+	slog.Info(fmt.Sprintf(msg, args...))
 }

@@ -36,15 +36,195 @@ import (
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/ignore"
 	"github.com/sourcegraph/zoekt/index"
+	"github.com/sourcegraph/zoekt/internal/testutil"
 	"github.com/sourcegraph/zoekt/query"
 	"github.com/sourcegraph/zoekt/search"
 )
 
+func TestGetCommitBranchPrefix(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-b", "work")
+	testutil.RunGit(t, dir, "commit", "--allow-empty", "-m", "local")
+	local := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "HEAD"))
+	testutil.RunGit(t, dir, "commit", "--allow-empty", "-m", "remote")
+	remote := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "HEAD"))
+	testutil.RunGit(t, dir, "update-ref", "refs/remotes/origin/main", remote)
+	testutil.RunGit(t, dir, "update-ref", "refs/remotes/origin/topic/nested", remote)
+	testutil.RunGit(t, dir, "update-ref", "refs/heads/main", local)
+	testutil.RunGit(t, dir, "update-ref", "refs/heads/refs/remotes/missing/main", local)
+	testutil.RunGit(t, dir, "update-ref", "refs/heads/remotes/missing/main", local)
+	testutil.RunGit(t, dir, "tag", "main", local)
+	testutil.RunGit(t, dir, "update-ref", "refs/heads/tagged", local)
+	testutil.RunGit(t, dir, "tag", "tagged", remote)
+	testutil.RunGit(t, dir, "tag", "-a", "annotated", "-m", "annotated", remote)
+	testutil.RunGit(t, dir, "update-ref", "refs/remotes/origin/only", remote)
+	testutil.RunGit(t, dir, "update-ref", "ORIG_HEAD", local)
+	testutil.RunGit(t, dir, "update-ref", "refs/meta/config", remote)
+	tagHash := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "refs/tags/annotated"))
+	treeHash := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "HEAD^{tree}"))
+	testutil.RunGit(t, dir, "tag", "-a", "refs/remotes/missing/main", "-m", "tree alias", treeHash)
+	for _, name := range []string{remote[:12], tagHash[:12]} {
+		testutil.RunGit(t, dir, "update-ref", "refs/heads/"+name, local)
+		testutil.RunGit(t, dir, "update-ref", "refs/remotes/origin/"+name, local)
+	}
+	for _, name := range []string{treeHash[:12], treeHash} {
+		testutil.RunGit(t, dir, "update-ref", "refs/heads/"+name, local)
+		testutil.RunGit(t, dir, "update-ref", "refs/remotes/origin/"+name, remote)
+	}
+
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, prefix, ref, want string
+	}{
+		{"remote", "refs/remotes/origin", "main", remote},
+		{"remote trailing slash", "refs/remotes/origin/", "main", remote},
+		{"remote shorthand prefix", "remotes/origin", "main", remote},
+		{"remote abbreviated prefix", "origin", "main", remote},
+		{"local shorthand prefix", "heads", "tagged", local},
+		{"tag shorthand prefix", "tags", "annotated", remote},
+		{"local versus tag", "refs/heads/", "tagged", local},
+		{"nested branch", "refs/remotes/origin", "topic/nested", remote},
+		{"missing namespace falls back", "refs/remotes/missing", "main", local},
+		{"missing shorthand namespace falls back", "remotes/missing", "main", local},
+		{"missing branch", "refs/remotes/origin", "missing", ""},
+		{"empty prefix", "", "main", local},
+		{"qualified local", "refs/remotes/origin", "refs/heads/main", local},
+		{"qualified remote", "refs/heads", "refs/remotes/origin/main", remote},
+		{"qualified tag", "refs/heads", "refs/tags/main", local},
+		{"annotated tag", "refs/tags", "annotated", remote},
+		{"commit hash", "refs/remotes/origin", local, local},
+		{"previous version hash", "", local, local},
+		{"HEAD", "refs/heads", "HEAD", remote},
+		{"HEAD parent", "refs/heads", "HEAD~1", local},
+		{"hash parent", "refs/heads", remote + "^", local},
+		{"abbreviated hash", "refs/remotes/origin", local[:12], local},
+		{"odd abbreviated hash", "refs/heads", remote[:11], remote},
+		{"hexadecimal branch versus tag object", "refs/heads", tagHash[:12], local},
+		{"branch versus hash", "refs/remotes/origin", remote[:12], local},
+		{"branch versus tag object", "refs/remotes/origin", tagHash[:12], local},
+		{"hexadecimal branch", "refs/remotes/origin", treeHash[:12], remote},
+		{"full hexadecimal branch", "refs/remotes/origin", treeHash, remote},
+		{"shorthand local ref", "refs/remotes/origin", "heads/work", remote},
+		{"shorthand remote ref", "refs/heads", "remotes/origin/main", remote},
+		{"remote branch with heads prefix", "refs/heads", "origin/main", remote},
+		{"shorthand tag ref", "refs/heads", "tags/annotated", remote},
+		{"custom qualified ref", "refs/heads", "meta/config", remote},
+		{"namespace-only parent", "refs/remotes/origin", "only~1", local},
+		{"namespace-only peel", "refs/remotes/origin", "only^0", remote},
+		{"namespaced expression", "refs/remotes/origin", "main^0", remote},
+		{"HEAD alias", "refs/remotes/origin", "@", remote},
+		{"top-level ref", "refs/remotes/origin", "ORIG_HEAD", local},
+		{"blob expression", "refs/remotes/origin", "main:file.txt", ""},
+		{"normalized fallback", "refs/remotes/origin", "missing/../only", remote},
+		{"empty revision fallback", "refs/heads/main", "", local},
+		{"tag as branch", "refs/heads", "annotated", remote},
+		{"tag missing from namespace", "refs/remotes/origin", "annotated", remote},
+		{"option-like name", "refs/heads", "--all", ""},
+		{"option-like name without prefix", "", "--output=x", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			commit, err := getCommit(repo, tt.prefix, tt.ref)
+			if tt.want == "" {
+				if !errors.Is(err, plumbing.ErrReferenceNotFound) {
+					t.Errorf("getCommit(%q, %q) error = %v, want reference not found", tt.prefix, tt.ref, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("getCommit(%q, %q): %v", tt.prefix, tt.ref, err)
+			} else if got := commit.Hash.String(); got != tt.want {
+				t.Errorf("getCommit(%q, %q) = %s, want %s", tt.prefix, tt.ref, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIndexBranchPrefixDelta(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-b", "work")
+	options := Options{
+		RepoDir:      dir,
+		BranchPrefix: "refs/remotes/origin",
+		Branches:     []string{"main"},
+		BuildOptions: index.Options{
+			IndexDir:              t.TempDir(),
+			RepositoryDescription: zoekt.Repository{Name: "repository"},
+			DisableCTags:          true,
+		},
+	}
+
+	for _, content := range []string{"initial remote payload", "updated remote payload"} {
+		if err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testutil.RunGit(t, dir, "add", ".")
+		testutil.RunGit(t, dir, "commit", "-m", content)
+		remote := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "HEAD"))
+		testutil.RunGit(t, dir, "update-ref", "refs/remotes/origin/main", remote)
+
+		if options.BuildOptions.IsDelta {
+			if err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte("wrong branch payload"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			testutil.RunGit(t, dir, "commit", "-am", "local competitor")
+			testutil.RunGit(t, dir, "branch", "main")
+		}
+
+		normalBuildCalled := false
+		_, err := indexGitRepo(options, gitIndexConfig{
+			prepareNormalBuild: func(options Options, repo *git.Repository) (map[fileKey]BlobLocation, map[string]map[string]plumbing.Hash, error) {
+				normalBuildCalled = true
+				return prepareNormalBuild(options, repo)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if options.BuildOptions.IsDelta && normalBuildCalled {
+			t.Fatal("delta build fell back to a normal build")
+		}
+
+		ss, err := search.NewDirectorySearcher(options.BuildOptions.IndexDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := ss.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{Whole: true})
+		ss.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Files) != 1 || string(result.Files[0].Content) != content {
+			t.Errorf("indexed files = %v, want file.txt with content %q", result.Files, content)
+		}
+		for _, shard := range options.BuildOptions.FindAllShards() {
+			repos, _, err := index.ReadMetadataPath(shard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []zoekt.RepositoryBranch{{Name: "main", Version: remote}}
+			if len(repos) != 1 || !cmp.Equal(repos[0].Branches, want) {
+				t.Errorf("indexed repositories = %v, want main at %s", repos, remote)
+			}
+		}
+		options.BuildOptions.IsDelta = true
+	}
+}
+
 func TestIndexEmptyRepo(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 
 	cmd := exec.Command("git", "init", "-b", "master", "repo")
 	cmd.Dir = dir
+	cmd.Env = testutil.GitEnv()
 
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("cmd.Run: %v", err)
@@ -67,6 +247,8 @@ func TestIndexEmptyRepo(t *testing.T) {
 }
 
 func TestIndexNonexistentRepo(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	desc := zoekt.Repository{
 		Name: "nonexistent",
@@ -88,16 +270,18 @@ func TestIndexNonexistentRepo(t *testing.T) {
 }
 
 func TestIndexTinyRepo(t *testing.T) {
+	t.Parallel()
+
 	// Create a repo with one file in it.
 	dir := t.TempDir()
-	executeCommand(t, dir, exec.Command("git", "init", "-b", "main", "repo"))
+	testutil.RunGit(t, dir, "init", "-b", "main", "repo")
 
 	repoDir := filepath.Join(dir, "repo")
 	if err := os.WriteFile(filepath.Join(repoDir, "file1.go"), []byte("package main\n\nfunc main() {}\n"), 0644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	executeCommand(t, repoDir, exec.Command("git", "add", "."))
-	executeCommand(t, repoDir, exec.Command("git", "commit", "-m", "initial commit"))
+	testutil.RunGit(t, repoDir, "add", ".")
+	testutil.RunGit(t, repoDir, "commit", "-m", "initial commit")
 
 	// Test that indexing accepts both the repo directory, and the .git subdirectory.
 	for _, testDir := range []string{"repo", "repo/.git"} {
@@ -132,23 +316,497 @@ func TestIndexTinyRepo(t *testing.T) {
 	}
 }
 
-func executeCommand(t *testing.T, dir string, cmd *exec.Cmd) *exec.Cmd {
-	cmd.Dir = dir
-	cmd.Env = []string{
-		"GIT_CONFIG_GLOBAL=",
-		"GIT_CONFIG_SYSTEM=",
-		"GIT_COMMITTER_NAME=Kierkegaard",
-		"GIT_COMMITTER_EMAIL=soren@apache.com",
-		"GIT_AUTHOR_NAME=Kierkegaard",
-		"GIT_AUTHOR_EMAIL=soren@apache.com",
+// A blob input error must not publish the documents read so far over the
+// existing index, whether they are still buffered or already staged as shards.
+func TestIndexGitRepo_InputFailurePreservesIndex(t *testing.T) {
+	for _, shardMax := range []int{1, 1024} {
+		t.Run(fmt.Sprintf("shardMax=%d", shardMax), func(t *testing.T) {
+			repoDir := filepath.Join(t.TempDir(), "repo")
+			testutil.RunGit(t, filepath.Dir(repoDir), "init", "-b", "main", "repo")
+			commit := func(version string) {
+				for _, name := range []string{"a.txt", "b.txt"} {
+					if err := os.WriteFile(filepath.Join(repoDir, name), []byte(version+"\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				testutil.RunGit(t, repoDir, "add", ".")
+				testutil.RunGit(t, repoDir, "commit", "-m", version)
+			}
+			indexDir := t.TempDir()
+			searchFiles := func() map[string]string {
+				s, err := search.NewDirectorySearcher(indexDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				result, err := s.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{Whole: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				files := map[string]string{}
+				for _, f := range result.Files {
+					files[f.FileName] = string(f.Content)
+				}
+				return files
+			}
+
+			commit("old")
+			opts := Options{
+				RepoDir:  repoDir,
+				Branches: []string{"main"},
+				BuildOptions: index.Options{
+					RepositoryDescription: zoekt.Repository{Name: "repo"},
+					IndexDir:              indexDir,
+					DisableCTags:          true,
+					ShardMax:              shardMax,
+					Parallelism:           2,
+					LargeFiles:            []string{"*"}, // Avoid the cat-file filter support probe.
+				},
+			}
+			if _, err := IndexGitRepo(opts); err != nil {
+				t.Fatal(err)
+			}
+			want := searchFiles()
+
+			// Replace git with a cat-file that returns the first new blob and then fails.
+			commit("new")
+			firstID := strings.TrimSpace(testutil.RunGit(t, repoDir, "rev-parse", "HEAD:a.txt"))
+			binDir := t.TempDir()
+			script := fmt.Sprintf("#!/bin/sh\nprintf '%s blob 4\\nnew\\n\\n'\nexit 17\n", firstID)
+			if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("ZOEKT_DISABLE_CATFILE_BATCH", "false")
+
+			if _, err := IndexGitRepo(opts); err == nil {
+				t.Fatal("IndexGitRepo succeeded, want input error")
+			}
+			if diff := cmp.Diff(want, searchFiles()); diff != "" {
+				t.Errorf("search after input failure (-want +got):\n%s", diff)
+			}
+		})
 	}
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("cmd.Run: %v", err)
+}
+
+func TestIndexGitRepo_Worktree(t *testing.T) {
+	t.Parallel()
+
+	_, worktreeDir := initGitWorktree(t, "file1.go", "package main\n\nfunc main() {}\n")
+	indexDir := t.TempDir()
+
+	opts := Options{
+		RepoDir:  worktreeDir,
+		Branches: []string{"HEAD"},
+		BuildOptions: index.Options{
+			RepositoryDescription: zoekt.Repository{Name: "repo"},
+			IndexDir:              indexDir,
+		},
 	}
-	return cmd
+
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatalf("IndexGitRepo(worktree): %v", err)
+	}
+
+	searcher, err := search.NewDirectorySearcher(indexDir)
+	if err != nil {
+		t.Fatal("NewDirectorySearcher", err)
+	}
+	defer searcher.Close()
+
+	results, err := searcher.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{})
+	if err != nil {
+		t.Fatal("search failed", err)
+	}
+
+	if len(results.Files) != 1 {
+		t.Fatalf("got search result %v, want 1 file", results.Files)
+	}
+}
+
+func TestIndexGitRepo_SharedClone(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-b", "main", "orig")
+	for _, name := range []string{"a/a.go", "b/b.go"} {
+		p := filepath.Join(dir, "orig", name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("package main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testutil.RunGit(t, filepath.Join(dir, "orig"), "add", ".")
+	testutil.RunGit(t, filepath.Join(dir, "orig"), "commit", "-m", "initial commit")
+
+	// The clone's new commit is local, but tree b/ is only in orig.
+	testutil.RunGit(t, dir, "clone", "--shared", "orig", "clone")
+	repoDir := filepath.Join(dir, "clone")
+	if err := os.WriteFile(filepath.Join(repoDir, "a", "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testutil.RunGit(t, repoDir, "commit", "-am", "change a")
+
+	indexDir := t.TempDir()
+	opts := Options{
+		RepoDir:  repoDir,
+		Branches: []string{"HEAD"},
+		BuildOptions: index.Options{
+			RepositoryDescription: zoekt.Repository{Name: "repo"},
+			IndexDir:              indexDir,
+		},
+	}
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatalf("IndexGitRepo: %v", err)
+	}
+
+	searcher, err := search.NewDirectorySearcher(indexDir)
+	if err != nil {
+		t.Fatal("NewDirectorySearcher", err)
+	}
+	defer searcher.Close()
+
+	results, err := searcher.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{})
+	if err != nil {
+		t.Fatal("search failed", err)
+	}
+	if len(results.Files) != 2 {
+		t.Fatalf("got search result %v, want 2 files", results.Files)
+	}
+}
+
+func TestIndexGitRepoPreservesRepositoryName(t *testing.T) {
+	t.Parallel()
+
+	repoDir, _ := initGitWorktree(t, "file1.go", "package main\n\nfunc main() {}\n")
+	indexDir := t.TempDir()
+	opts := Options{
+		RepoDir:  repoDir,
+		Branches: []string{"HEAD"},
+		BuildOptions: index.Options{
+			RepositoryDescription: zoekt.Repository{Name: "local/repo"},
+			IndexDir:              indexDir,
+			DisableCTags:          true,
+		},
+	}
+
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatal(err)
+	}
+	shards, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shards) != 1 {
+		t.Fatalf("got %d shards, want 1", len(shards))
+	}
+	repositories, _, err := index.ReadMetadataPath(shards[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := repositories[0].Name, opts.BuildOptions.RepositoryDescription.Name; got != want {
+		t.Fatalf("repository name is %q, want %q", got, want)
+	}
+}
+
+func TestIndexGitRepoPrefersConfiguredRepositoryName(t *testing.T) {
+	t.Parallel()
+
+	configuredName := "github.com/sgtest/go-diff"
+	fallbackName := url.QueryEscape(configuredName)
+	repoDir, _ := initGitWorktree(t, "file1.go", "package main\n\nfunc main() {}\n")
+	testutil.RunGit(t, repoDir, "config", "zoekt.name", configuredName)
+
+	indexDir := t.TempDir()
+	opts := Options{
+		RepoDir:  repoDir,
+		Branches: []string{"HEAD"},
+		BuildOptions: index.Options{
+			RepositoryDescription: zoekt.Repository{Name: fallbackName},
+			IndexDir:              indexDir,
+			DisableCTags:          true,
+		},
+	}
+
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatal(err)
+	}
+	shards, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shards) != 1 {
+		t.Fatalf("got %d shards, want 1", len(shards))
+	}
+	repositories, _, err := index.ReadMetadataPath(shards[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := repositories[0].Name; got != configuredName {
+		t.Fatalf("repository name is %q, want %q", got, configuredName)
+	}
+	if got, wantPrefix := filepath.Base(shards[0]), url.QueryEscape(configuredName)+"_v"; !strings.HasPrefix(got, wantPrefix) {
+		t.Fatalf("shard name is %q, want prefix %q", got, wantPrefix)
+	}
+}
+
+func TestIndexGitRepoPreservesRepositoryNameOnTemplateError(t *testing.T) {
+	t.Parallel()
+
+	repoDir, _ := initGitWorktree(t, "file1.go", "package main\n\nfunc main() {}\n")
+	testutil.RunGit(t, repoDir, "config", "remote.origin.url", "git@example.com:sourcegraph/zoekt.git")
+
+	indexDir := t.TempDir()
+	opts := Options{
+		RepoDir:  repoDir,
+		Branches: []string{"HEAD"},
+		BuildOptions: index.Options{
+			RepositoryDescription: zoekt.Repository{Name: "local/repo"},
+			IndexDir:              indexDir,
+			DisableCTags:          true,
+		},
+	}
+
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatal(err)
+	}
+	shards, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shards) != 1 {
+		t.Fatalf("got %d shards, want 1", len(shards))
+	}
+	repositories, _, err := index.ReadMetadataPath(shards[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := repositories[0].Name, opts.BuildOptions.RepositoryDescription.Name; got != want {
+		t.Fatalf("repository name is %q, want %q", got, want)
+	}
+}
+
+func TestOpenRepoVariants(t *testing.T) {
+	t.Parallel()
+
+	repoDir, worktreeDir := initGitWorktree(t, "file1.go", "package main\n\nfunc main() {}\n")
+	bareDir := cloneBareRepo(t, repoDir)
+
+	paths := []struct {
+		name string
+		path string
+	}{
+		{name: "repo root", path: repoDir},
+		{name: "dot git dir", path: filepath.Join(repoDir, ".git")},
+		{name: "worktree root", path: worktreeDir},
+		{name: "bare repo root", path: bareDir},
+	}
+
+	openers := []struct {
+		name string
+		open func(t *testing.T, repoDir string) *git.Repository
+	}{
+		{
+			name: "plain",
+			open: func(t *testing.T, repoDir string) *git.Repository {
+				t.Helper()
+
+				repo, err := plainOpenRepo(repoDir)
+				if err != nil {
+					t.Fatalf("plainOpenRepo(%q): %v", repoDir, err)
+				}
+
+				return repo
+			},
+		},
+		{
+			name: "optimized",
+			open: func(t *testing.T, repoDir string) *git.Repository {
+				t.Helper()
+
+				repo, closer, err := openRepo(repoDir)
+				if err != nil {
+					t.Fatalf("openRepo(%q): %v", repoDir, err)
+				}
+				t.Cleanup(func() {
+					_ = closer.Close()
+				})
+
+				return repo
+			},
+		},
+	}
+
+	for _, opener := range openers {
+		for _, tc := range paths {
+			t.Run(opener.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				repo := opener.open(t, tc.path)
+
+				head, err := repo.Head()
+				if err != nil {
+					t.Fatalf("repo.Head(): %v", err)
+				}
+
+				if _, err := repo.CommitObject(head.Hash()); err != nil {
+					t.Fatalf("repo.CommitObject(%s): %v", head.Hash(), err)
+				}
+			})
+		}
+	}
+}
+
+func TestIndexGitRepo_BareRepo_LegacyRepoOpen(t *testing.T) {
+	repoDir, _ := initGitWorktree(t, "file1.go", "package main\n\nfunc main() {}\n")
+	bareDir := cloneBareRepo(t, repoDir)
+	indexDir := t.TempDir()
+
+	t.Setenv("ZOEKT_DISABLE_GOGIT_OPTIMIZATION", "true")
+
+	opts := Options{
+		RepoDir:  bareDir,
+		Branches: []string{"main"},
+		BuildOptions: index.Options{
+			RepositoryDescription: zoekt.Repository{Name: "repo"},
+			IndexDir:              indexDir,
+		},
+	}
+
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatalf("IndexGitRepo(bare, legacy open): %v", err)
+	}
+
+	searcher, err := search.NewDirectorySearcher(indexDir)
+	if err != nil {
+		t.Fatal("NewDirectorySearcher", err)
+	}
+	defer searcher.Close()
+
+	results, err := searcher.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{})
+	if err != nil {
+		t.Fatal("search failed", err)
+	}
+
+	if len(results.Files) != 1 || results.Files[0].FileName != "file1.go" {
+		t.Fatalf("got search result %v, want file1.go", results.Files)
+	}
+}
+
+func TestCatfileFilterSpec(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		opts Options
+		want string
+	}{
+		{
+			name: "size max",
+			opts: Options{BuildOptions: index.Options{SizeMax: 1 << 20}},
+			want: "blob:limit=1048577",
+		},
+		{
+			name: "large file exception disables filter",
+			opts: Options{BuildOptions: index.Options{SizeMax: 1 << 20, LargeFiles: []string{"*.bin"}}},
+			want: "",
+		},
+		{
+			name: "zero size max disables filter",
+			opts: Options{BuildOptions: index.Options{SizeMax: 0}},
+			want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := catfileFilterSpec(tc.opts); got != tc.want {
+				t.Fatalf("catfileFilterSpec() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIndexGitRepo_CatfileFilterUnsupportedFallsBack(t *testing.T) {
+	repoDir, _ := initGitWorktree(t, "hello.txt", "hello world\n")
+	indexDir := t.TempDir()
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	fakeGit := filepath.Join(binDir, "git")
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" != cat-file ]; then exec %q \"$@\"; fi\necho 'cat-file --filter unsupported' >&2\nexit 129\n", realGit)
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(%q): %v", fakeGit, err)
+	}
+	t.Setenv("PATH", binDir)
+	t.Setenv("ZOEKT_DISABLE_CATFILE_BATCH", "false")
+
+	opts := Options{
+		RepoDir:  repoDir,
+		Branches: []string{"main"},
+		BuildOptions: index.Options{
+			DisableCTags:          true,
+			RepositoryDescription: zoekt.Repository{Name: "repo"},
+			IndexDir:              indexDir,
+			SizeMax:               1 << 20,
+		},
+	}
+	if _, err := IndexGitRepo(opts); err != nil {
+		t.Fatalf("IndexGitRepo: %v", err)
+	}
+
+	searcher, err := search.NewDirectorySearcher(indexDir)
+	if err != nil {
+		t.Fatal("NewDirectorySearcher", err)
+	}
+	defer searcher.Close()
+
+	results, err := searcher.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{})
+	if err != nil {
+		t.Fatal("search failed", err)
+	}
+	if len(results.Files) != 1 || results.Files[0].FileName != "hello.txt" {
+		t.Fatalf("got search result %v, want hello.txt", results.Files)
+	}
+}
+
+func initGitWorktree(t *testing.T, fileName, content string) (string, string) {
+	t.Helper()
+
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-b", "main", "repo")
+
+	repoDir := filepath.Join(dir, "repo")
+	if err := os.WriteFile(filepath.Join(repoDir, fileName), []byte(content), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	testutil.RunGit(t, repoDir, "config", "remote.origin.url", "git@github.com:sourcegraph/zoekt.git")
+	testutil.RunGit(t, repoDir, "add", ".")
+	testutil.RunGit(t, repoDir, "commit", "-m", "initial commit")
+
+	worktreeDir := filepath.Join(dir, "wt")
+	testutil.RunGit(t, repoDir, "worktree", "add", "-b", "worktree-branch", worktreeDir)
+
+	return repoDir, worktreeDir
+}
+
+func cloneBareRepo(t *testing.T, repoDir string) string {
+	t.Helper()
+
+	bareDir := filepath.Join(t.TempDir(), "repo.git")
+	testutil.RunGit(t, filepath.Dir(repoDir), "clone", "--bare", repoDir, bareDir)
+
+	return bareDir
 }
 
 func TestIndexDeltaBasic(t *testing.T) {
+	t.Parallel()
+
 	type branchToDocumentMap map[string][]index.Document
 
 	type step struct {
@@ -629,7 +1287,6 @@ func TestIndexDeltaBasic(t *testing.T) {
 			},
 		},
 	} {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -638,13 +1295,11 @@ func TestIndexDeltaBasic(t *testing.T) {
 			repositoryDir := t.TempDir()
 
 			// setup: initialize the repository and all of its branches
-			runScript(t, repositoryDir, "git init -b master")
-			runScript(t, repositoryDir, fmt.Sprintf("git config user.email %q", "you@example.com"))
-			runScript(t, repositoryDir, fmt.Sprintf("git config user.name %q", "Your Name"))
+			testutil.RunGit(t, repositoryDir, "init", "-b", "master")
 
 			for _, b := range test.branches {
-				runScript(t, repositoryDir, fmt.Sprintf("git checkout -b %q", b))
-				runScript(t, repositoryDir, fmt.Sprintf("git commit --allow-empty -m %q", "empty commit"))
+				testutil.RunGit(t, repositoryDir, "checkout", "-b", b)
+				testutil.RunGit(t, repositoryDir, "commit", "--allow-empty", "-m", "empty commit")
 			}
 
 			for _, step := range test.steps {
@@ -654,7 +1309,7 @@ func TestIndexDeltaBasic(t *testing.T) {
 
 						hadChange := false
 
-						runScript(t, repositoryDir, fmt.Sprintf("git checkout %q", b))
+						testutil.RunGit(t, repositoryDir, "checkout", b)
 
 						for _, d := range step.deletedDocuments[b] {
 							hadChange = true
@@ -665,8 +1320,6 @@ func TestIndexDeltaBasic(t *testing.T) {
 							if err != nil {
 								t.Fatalf("deleting file %q: %s", d.Name, err)
 							}
-
-							runScript(t, repositoryDir, fmt.Sprintf("git add %q", file))
 						}
 
 						for _, d := range step.addedDocuments[b] {
@@ -683,15 +1336,14 @@ func TestIndexDeltaBasic(t *testing.T) {
 							if err != nil {
 								t.Fatalf("writing file %q: %s", d.Name, err)
 							}
-
-							runScript(t, repositoryDir, fmt.Sprintf("git add %q", file))
 						}
 
 						if !hadChange {
 							continue
 						}
 
-						runScript(t, repositoryDir, fmt.Sprintf("git commit -m %q", step.name))
+						testutil.RunGit(t, repositoryDir, "add", "-A")
+						testutil.RunGit(t, repositoryDir, "commit", "-m", step.name)
 					}
 
 					// setup: prepare indexOptions with given overrides
@@ -794,7 +1446,7 @@ func TestIndexDeltaBasic(t *testing.T) {
 					}
 
 					compareOptions := []cmp.Option{
-						cmpopts.IgnoreFields(index.Document{}, "Branches"),
+						cmpopts.IgnoreFields(index.Document{}, "Branches", "rankFlags"),
 						cmpopts.EquateEmpty(),
 					}
 
@@ -807,29 +1459,115 @@ func TestIndexDeltaBasic(t *testing.T) {
 	}
 }
 
-func runScript(t *testing.T, cwd string, script string) {
-	t.Helper()
-
-	err := os.MkdirAll(cwd, 0o755)
-	if err != nil {
-		t.Fatalf("ensuring path %q exists: %s", cwd, err)
+// A delta build of a repository that was merged into a compound shard must
+// fall back to a normal build instead of failing on every attempt.
+func TestIndexGitRepo_DeltaInCompoundShardFallsBack(t *testing.T) {
+	indexDir := t.TempDir()
+	repoDir := t.TempDir()
+	testutil.RunGit(t, repoDir, "init", "-b", "main")
+	write := func(content string) {
+		if err := os.WriteFile(filepath.Join(repoDir, "f.txt"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testutil.RunGit(t, repoDir, "add", "-A")
+		testutil.RunGit(t, repoDir, "commit", "-m", content)
+	}
+	opts := func(delta bool) Options {
+		return Options{
+			RepoDir:  filepath.Join(repoDir, ".git"),
+			Branches: []string{"main"},
+			BuildOptions: index.Options{
+				IndexDir:              indexDir,
+				RepositoryDescription: zoekt.Repository{Name: "repo", ID: 1},
+				DisableCTags:          true,
+				ShardMerging:          true,
+				IsDelta:               delta,
+			},
+		}
 	}
 
-	cmd := exec.Command("sh", "-euxc", script)
-	cmd.Dir = cwd
-	cmd.Env = append([]string{"GIT_CONFIG_GLOBAL=", "GIT_CONFIG_SYSTEM="}, os.Environ()...)
+	write("oldneedle")
+	if _, err := IndexGitRepo(opts(false)); err != nil {
+		t.Fatal(err)
+	}
 
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("execution error: %v, output %s", err, out)
+	// Merge the repository with another one into a compound shard, as
+	// indexserver does for repositories without recent commits.
+	other := index.Options{
+		IndexDir:              indexDir,
+		RepositoryDescription: zoekt.Repository{Name: "other", ID: 2},
+		DisableCTags:          true,
+	}
+	b, err := index.NewBuilder(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddFile("o.txt", []byte("other")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	simple, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
+	if err != nil || len(simple) != 2 {
+		t.Fatalf("want 2 simple shards, got %v, %v", simple, err)
+	}
+	var files []index.IndexFile
+	for _, fn := range simple {
+		f, err := os.Open(fn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		inf, err := index.NewIndexFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inf.Close()
+		files = append(files, inf)
+	}
+	tmp, dst, err := index.Merge(indexDir, files...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fn := range simple {
+		if err := os.Remove(fn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		t.Fatal(err)
+	}
+
+	write("newneedle")
+	if _, err := IndexGitRepo(opts(true)); err != nil {
+		t.Fatalf("delta build of repository in compound shard: %v", err)
+	}
+
+	ss, err := search.NewDirectorySearcher(indexDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	for needle, want := range map[string]int{"newneedle": 1, "oldneedle": 0, "other": 1} {
+		res, err := ss.Search(context.Background(), &query.Substring{Pattern: needle, Content: true}, &zoekt.SearchOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Files) != want {
+			t.Errorf("%q: got %d files, want %d", needle, len(res.Files), want)
+		}
 	}
 }
 
 func TestSetTemplates_e2e(t *testing.T) {
+	t.Parallel()
+
 	repositoryDir := t.TempDir()
 
 	// setup: initialize the repository and all of its branches
-	runScript(t, repositoryDir, "git init -b master")
-	runScript(t, repositoryDir, "git config remote.origin.url git@github.com:sourcegraph/zoekt.git")
+	testutil.RunGit(t, repositoryDir, "init", "-b", "master")
+	testutil.RunGit(t, repositoryDir, "config", "remote.origin.url", "git@github.com:sourcegraph/zoekt.git")
 	desc := zoekt.Repository{}
 	if err := setTemplatesFromConfig(&desc, repositoryDir); err != nil {
 		t.Fatalf("setTemplatesFromConfig: %v", err)
@@ -840,7 +1578,24 @@ func TestSetTemplates_e2e(t *testing.T) {
 	}
 }
 
+func TestSetTemplates_Worktree(t *testing.T) {
+	t.Parallel()
+
+	_, worktreeDir := initGitWorktree(t, "hello.go", "package main\n")
+	desc := zoekt.Repository{}
+
+	if err := setTemplatesFromConfig(&desc, worktreeDir); err != nil {
+		t.Fatalf("setTemplatesFromConfig(worktree): %v", err)
+	}
+
+	if got, want := desc.FileURLTemplate, `{{URLJoinPath "https://github.com/sourcegraph/zoekt" "blob" .Version .Path}}`; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestSetTemplates(t *testing.T) {
+	t.Parallel()
+
 	base := "https://example.com/repo/name"
 	version := "VERSION"
 	path := "dir/name.txt"
@@ -881,6 +1636,16 @@ func TestSetTemplates(t *testing.T) {
 		file:   "https://example.com/repo/name/dir/name.txt?at=VERSION",
 		line:   "#10",
 	}, {
+		typ:    "bitbucket-cloud",
+		commit: "https://example.com/repo/name/commits/VERSION",
+		file:   "https://example.com/repo/name/src/VERSION/dir/name.txt",
+		line:   "#10",
+	}, {
+		typ:    "azuredevops",
+		commit: "https://example.com/repo/name/commit/VERSION",
+		file:   "https://example.com/repo/name?path=/dir/name.txt&version=GCVERSION&_a=contents",
+		line:   "&line=10&lineEnd=10&lineStartColumn=1&lineEndColumn=200",
+	}, {
 		typ:    "gitlab",
 		commit: "https://example.com/repo/name/-/commit/VERSION",
 		file:   "https://example.com/repo/name/-/blob/VERSION/dir/name.txt",
@@ -894,6 +1659,8 @@ func TestSetTemplates(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.typ, func(t *testing.T) {
+			t.Parallel()
+
 			assertOutput := func(templateText string, want string) {
 				t.Helper()
 
@@ -930,9 +1697,8 @@ func TestSetTemplates(t *testing.T) {
 }
 
 func BenchmarkPrepareNormalBuild(b *testing.B) {
-	// NOTE: To run the benchmark, download a large repo (like github.com/chromium/chromium/) and change this to its path.
-	repoDir := "/path/to/your/repo"
-	repo, err := git.PlainOpen(repoDir)
+	repoDir := requireBenchGitRepo(b)
+	repo, err := plainOpenRepo(repoDir)
 	if err != nil {
 		b.Fatalf("Failed to open test repository: %v", err)
 	}
@@ -941,7 +1707,7 @@ func BenchmarkPrepareNormalBuild(b *testing.B) {
 		RepoDir:      repoDir,
 		Submodules:   false,
 		BranchPrefix: "refs/heads/",
-		Branches:     []string{"main"},
+		Branches:     []string{"HEAD"},
 		BuildOptions: index.Options{
 			RepositoryDescription: zoekt.Repository{
 				Name: "test-repo",
@@ -966,5 +1732,335 @@ func BenchmarkPrepareNormalBuild(b *testing.B) {
 
 	if len(repos) == 0 || len(branchVersions) == 0 {
 		b.Fatalf("Unexpected empty results")
+	}
+}
+
+func TestSetTemplates_RepoID(t *testing.T) {
+	t.Parallel()
+
+	// Each case's config is applied in order with git config.
+	cases := []struct {
+		name    string
+		config  []string
+		want    uint32
+		wantErr bool
+	}{
+		{name: "valid", config: []string{"zoekt.name", "example.com/repo", "zoekt.repoid", "12345"}, want: 12345},
+		{name: "max uint32", config: []string{"zoekt.name", "example.com/repo", "zoekt.repoid", "4294967295"}, want: 4294967295},
+		{name: "out of range", config: []string{"zoekt.name", "example.com/repo", "zoekt.repoid", "4294967296"}, wantErr: true},
+		{name: "malformed", config: []string{"zoekt.name", "example.com/repo", "zoekt.repoid", "abc"}, wantErr: true},
+		{name: "malformed without name or origin", config: []string{"zoekt.repoid", "abc"}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			testutil.RunGit(t, dir, "init", "-b", "master")
+			for i := 0; i < len(tc.config); i += 2 {
+				testutil.RunGit(t, dir, "config", tc.config[i], tc.config[i+1])
+			}
+
+			desc := zoekt.Repository{}
+			err := setTemplatesFromConfig(&desc, dir)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("setTemplatesFromConfig error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if desc.ID != tc.want {
+				t.Fatalf("got ID %d, want %d", desc.ID, tc.want)
+			}
+		})
+	}
+}
+
+func TestSetTemplates_TenantID(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		tenantID string
+		want     int
+		wantErr  bool
+	}{
+		{tenantID: "5", want: 5},
+		{tenantID: "0", want: 0},
+		{tenantID: "-1", wantErr: true},
+		{tenantID: "abc", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tenantID, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			testutil.RunGit(t, dir, "init", "-b", "master")
+			testutil.RunGit(t, dir, "config", "zoekt.name", "example.com/repo")
+			testutil.RunGit(t, dir, "config", "zoekt.tenantID", tc.tenantID)
+
+			desc := zoekt.Repository{}
+			err := setTemplatesFromConfig(&desc, dir)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("setTemplatesFromConfig error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if desc.TenantID != tc.want {
+				t.Fatalf("got TenantID %d, want %d", desc.TenantID, tc.want)
+			}
+		})
+	}
+}
+
+// A bad URL template only affects result links, so the rest of the config must
+// still be applied.
+func TestSetTemplates_URLErrorKeepsConfig(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-b", "master")
+	for _, kv := range [][2]string{
+		{"zoekt.web-url", "https://example.com"},
+		{"zoekt.web-url-type", "nope"},
+		{"zoekt.repoid", "42"},
+		{"zoekt.tenantID", "5"},
+		{"zoekt.public", "1"},
+		{"zoekt.github-stars", "100"},
+	} {
+		testutil.RunGit(t, dir, "config", kv[0], kv[1])
+	}
+
+	desc := zoekt.Repository{}
+	if err := setTemplatesFromConfig(&desc, dir); err != nil {
+		t.Fatalf("setTemplatesFromConfig: %v", err)
+	}
+	if desc.ID != 42 || desc.TenantID != 5 || desc.RawConfig["public"] != "1" || desc.Rank == 0 {
+		t.Fatalf("config not applied: ID=%d TenantID=%d RawConfig=%v Rank=%d", desc.ID, desc.TenantID, desc.RawConfig, desc.Rank)
+	}
+}
+
+func TestIndexGitRepo_InvalidRepoID(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-b", "main", "repo")
+
+	repoDir := filepath.Join(dir, "repo")
+	if err := os.WriteFile(filepath.Join(repoDir, "file1.go"), []byte("package main\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	testutil.RunGit(t, repoDir, "add", ".")
+	testutil.RunGit(t, repoDir, "commit", "-m", "initial commit")
+	testutil.RunGit(t, repoDir, "config", "zoekt.repoid", "4294967296")
+
+	opts := Options{
+		RepoDir:  repoDir,
+		Branches: []string{"main"},
+		BuildOptions: index.Options{
+			RepositoryDescription: zoekt.Repository{Name: "repo"},
+			IndexDir:              dir,
+		},
+	}
+
+	_, err := IndexGitRepo(opts)
+	if err == nil || !strings.Contains(err.Error(), "zoekt.repoid") {
+		t.Fatalf("IndexGitRepo error = %v, want an invalid zoekt.repoid error", err)
+	}
+
+	shards, err := filepath.Glob(filepath.Join(dir, "*.zoekt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shards) != 0 {
+		t.Fatalf("expected no shards to be written, got %v", shards)
+	}
+}
+
+// A delta build must not index paths that the repository's ignore file
+// excludes. A normal build skips them, so a later change to such a file must
+// not make it searchable.
+func TestIndexDeltaHonorsIgnoreFile(t *testing.T) {
+	t.Parallel()
+
+	repoDir := t.TempDir()
+	indexDir := t.TempDir()
+	testutil.RunGit(t, repoDir, "init", "-b", "main")
+
+	write := func(name, content string) {
+		t.Helper()
+		p := filepath.Join(repoDir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(msg string) {
+		t.Helper()
+		testutil.RunGit(t, repoDir, "add", "-A")
+		testutil.RunGit(t, repoDir, "commit", "-m", msg)
+	}
+
+	write(ignore.IgnoreFile, "vendor/\n")
+	write("main.go", "package main // first\n")
+	write("vendor/lib/lib.go", "package lib // vendoredcode one\n")
+	commit("initial")
+
+	build := func(isDelta bool) {
+		t.Helper()
+		opts := Options{
+			RepoDir:  filepath.Join(repoDir, ".git"),
+			Branches: []string{"HEAD"},
+			BuildOptions: index.Options{
+				IndexDir:              indexDir,
+				RepositoryDescription: zoekt.Repository{Name: "repo"},
+				IsDelta:               isDelta,
+				DisableCTags:          true,
+			},
+		}
+		var deltaFailed bool
+		_, err := indexGitRepo(opts, gitIndexConfig{
+			prepareDeltaBuild: func(o Options, r *git.Repository) (map[fileKey]BlobLocation, map[string]map[string]plumbing.Hash, []string, error) {
+				repos, versions, changed, err := prepareDeltaBuild(o, r)
+				deltaFailed = err != nil
+				return repos, versions, changed, err
+			},
+		})
+		if err != nil {
+			t.Fatalf("indexGitRepo(delta=%t): %v", isDelta, err)
+		}
+		if deltaFailed {
+			t.Fatal("delta build unexpectedly fell back to a normal build")
+		}
+	}
+
+	searchNames := func(pattern string) []string {
+		t.Helper()
+		ss, err := search.NewDirectorySearcher(indexDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ss.Close()
+		res, err := ss.Search(context.Background(), &query.Substring{Pattern: pattern}, &zoekt.SearchOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, f := range res.Files {
+			names = append(names, f.FileName)
+		}
+		return names
+	}
+
+	build(false)
+	if got := searchNames("vendoredcode"); len(got) != 0 {
+		t.Fatalf("normal build: ignored files are searchable: %v", got)
+	}
+
+	write("main.go", "package main // second\n")
+	write("vendor/lib/lib.go", "package lib // vendoredcode two\n")
+	write("vendor/lib/new.go", "package lib // vendoredcode new\n")
+	commit("update vendored code")
+
+	build(true)
+	if got := searchNames("second"); len(got) != 1 {
+		t.Fatalf("delta build: want main.go to be updated, got %v", got)
+	}
+	if got := searchNames("vendoredcode"); len(got) != 0 {
+		t.Errorf("delta build: files excluded by %s are searchable: %v", ignore.IgnoreFile, got)
+	}
+}
+
+// A branch whose name consists of hex digits, such as a ticket number, must be
+// indexed at the branch tip, as git resolves it, even if the name is also the
+// prefix of another commit's ID.
+func TestIndexGitRepo_HexBranchName(t *testing.T) {
+	repoDir := t.TempDir()
+	testutil.RunGit(t, repoDir, "init", "-b", "main")
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testutil.RunGit(t, repoDir, "add", "-A")
+		testutil.RunGit(t, repoDir, "commit", "-m", content)
+	}
+	write("old content")
+	old := strings.TrimSpace(testutil.RunGit(t, repoDir, "rev-parse", "HEAD"))
+	write("new content")
+	tip := strings.TrimSpace(testutil.RunGit(t, repoDir, "rev-parse", "HEAD"))
+
+	branch := old[:4]
+	testutil.RunGit(t, repoDir, "branch", branch, tip)
+	if got := strings.TrimSpace(testutil.RunGit(t, repoDir, "rev-parse", branch)); got != tip {
+		t.Fatalf("git rev-parse %s = %s, want branch tip %s", branch, got, tip)
+	}
+
+	// ZOEKT_DISABLE_CATFILE_BATCH=true resolves the branch with go-git.
+	for _, disableGitBinary := range []string{"false", "true"} {
+		t.Run("ZOEKT_DISABLE_CATFILE_BATCH="+disableGitBinary, func(t *testing.T) {
+			t.Setenv("ZOEKT_DISABLE_CATFILE_BATCH", disableGitBinary)
+			indexDir := t.TempDir()
+			opts := Options{
+				RepoDir:      filepath.Join(repoDir, ".git"),
+				BranchPrefix: "refs/heads/",
+				Branches:     []string{branch},
+				BuildOptions: index.Options{
+					IndexDir:              indexDir,
+					RepositoryDescription: zoekt.Repository{Name: "repo"},
+					DisableCTags:          true,
+				},
+			}
+			if _, err := IndexGitRepo(opts); err != nil {
+				t.Fatal(err)
+			}
+
+			ss, err := search.NewDirectorySearcher(indexDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ss.Close()
+			res, err := ss.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{Whole: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Files) != 1 || string(res.Files[0].Content) != "new content" {
+				var got []string
+				for _, f := range res.Files {
+					got = append(got, string(f.Content))
+				}
+				t.Errorf("branch %q: indexed content %q, want the branch tip's %q", branch, got, "new content")
+			}
+
+			repo, _, ok, err := opts.BuildOptions.FindRepositoryMetadata()
+			if err != nil || !ok {
+				t.Fatalf("FindRepositoryMetadata: ok=%t, err=%v", ok, err)
+			}
+			if got := repo.Branches; len(got) != 1 || got[0].Version != tip {
+				t.Errorf("branch %q: indexed version %v, want %s (not %s)", branch, got, tip, old)
+			}
+		})
+	}
+}
+
+// Branches resolve in the indexed repository even when the environment
+// points git at another one, such as when zoekt runs from a git hook.
+func TestGetCommitIgnoresInheritedGitDir(t *testing.T) {
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-b", "main")
+	testutil.RunGit(t, dir, "commit", "--allow-empty", "-m", "indexed")
+	want := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "HEAD"))
+
+	other := t.TempDir()
+	testutil.RunGit(t, other, "init", "-b", "main")
+	testutil.RunGit(t, other, "commit", "--allow-empty", "-m", "other")
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := getCommit(repo, "refs/heads/", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := commit.Hash.String(); got != want {
+		t.Errorf("getCommit resolved main to %s, want %s from the indexed repository", got, want)
 	}
 }

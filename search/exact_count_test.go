@@ -12,6 +12,7 @@ import (
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
+	"github.com/sourcegraph/zoekt/internal/shardtest"
 	"github.com/sourcegraph/zoekt/internal/testutil"
 	"github.com/sourcegraph/zoekt/query"
 )
@@ -19,11 +20,11 @@ import (
 func TestShardedSearchWithExactCountAggregatesRealShards(t *testing.T) {
 	ss := newShardedSearcher(2)
 	ss.replace(map[string]zoekt.Searcher{
-		"one": searcherForTest(t, testShardBuilder(t,
+		"one": shardtest.Searcher(t, shardtest.Builder(t,
 			&zoekt.Repository{ID: 1, Name: "one", Rank: 100},
 			index.Document{Name: "a.go", Content: []byte("needle needle\nneedle\n")},
 		)),
-		"two": searcherForTest(t, testShardBuilder(t,
+		"two": shardtest.Searcher(t, shardtest.Builder(t,
 			&zoekt.Repository{ID: 2, Name: "two"},
 			index.Document{Name: "b.go", Content: []byte("needle\n")},
 			index.Document{Name: "c.go", Content: []byte("needle\n")},
@@ -72,7 +73,7 @@ func TestShardedSearchWithExactCountAggregatesRealShards(t *testing.T) {
 func TestShardedSearchWithExactCountBudgetExpiryPreservesResult(t *testing.T) {
 	ss := newShardedSearcher(1)
 	ss.replace(map[string]zoekt.Searcher{
-		"one": searcherForTest(t, testShardBuilder(t,
+		"one": shardtest.Searcher(t, shardtest.Builder(t,
 			&zoekt.Repository{ID: 1, Name: "one"},
 			index.Document{Name: "a.go", Content: []byte("needle\n")},
 			index.Document{Name: "b.go", Content: []byte("needle\n")},
@@ -196,7 +197,7 @@ func TestShardSearchModeTracksCountingAndResultRetention(t *testing.T) {
 func TestShardedSearchWithExactCountRequestCancellation(t *testing.T) {
 	ss := newShardedSearcher(1)
 	ss.replace(map[string]zoekt.Searcher{
-		"one": searcherForTest(t, testShardBuilder(t,
+		"one": shardtest.Searcher(t, shardtest.Builder(t,
 			&zoekt.Repository{ID: 1, Name: "one"},
 			index.Document{Name: "a.go", Content: []byte("needle\n")},
 		)),
@@ -213,7 +214,7 @@ func TestShardedSearchWithExactCountRequestCancellation(t *testing.T) {
 func TestTypeRepoSearcherExposesExactCountContract(t *testing.T) {
 	ss := newShardedSearcher(1)
 	ss.replace(map[string]zoekt.Searcher{
-		"one": searcherForTest(t, testShardBuilder(t,
+		"one": shardtest.Searcher(t, shardtest.Builder(t,
 			&zoekt.Repository{ID: 1, Name: "one"},
 			index.Document{Name: "a.go", Content: []byte("needle\n")},
 		)),
@@ -241,7 +242,7 @@ func TestTypeRepoSearcherExposesExactCountContract(t *testing.T) {
 
 func TestDirectorySearcherExposesExactCountContract(t *testing.T) {
 	dir := t.TempDir()
-	builder := testShardBuilder(t,
+	builder := shardtest.Builder(t,
 		&zoekt.Repository{ID: 1, Name: "one"},
 		index.Document{Name: "a.go", Content: []byte("needle\nneedle\n")},
 	)

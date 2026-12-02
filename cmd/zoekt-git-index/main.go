@@ -17,6 +17,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"log"
 	"os"
@@ -31,6 +32,7 @@ import (
 	"github.com/sourcegraph/zoekt/gitindex"
 	"github.com/sourcegraph/zoekt/internal/ctags"
 	"github.com/sourcegraph/zoekt/internal/profiler"
+	"github.com/sourcegraph/zoekt/languages"
 )
 
 func run() int {
@@ -46,6 +48,7 @@ func run() int {
 	isDelta := flag.Bool("delta", false, "whether we should use delta build")
 	deltaShardNumberFallbackThreshold := flag.Uint64("delta_threshold", 0, "upper limit on the number of preexisting shards that can exist before attempting a delta build (0 to disable fallback behavior)")
 	languageMap := flag.String("language_map", "", "a mapping between a language and its ctags processor (a:0,b:3).")
+	metaFile := flag.String("meta", "", "path to .meta JSON file with repository description")
 
 	cpuProfile := flag.String("cpu_profile", "", "write cpu profile to `file`")
 
@@ -77,6 +80,16 @@ func run() int {
 	opts := cmd.OptionsFromFlags()
 	opts.IsDelta = *isDelta
 
+	if *metaFile != "" {
+		data, err := os.ReadFile(*metaFile)
+		if err != nil {
+			log.Fatalf("failed to read .meta file %s: %v", *metaFile, err)
+		}
+		if err := json.Unmarshal(data, &opts.RepositoryDescription); err != nil {
+			log.Fatalf("failed to decode .meta file %s: %v", *metaFile, err)
+		}
+	}
+
 	var branches []string
 	if *branchesStr != "" {
 		branches = strings.Split(*branchesStr, ",")
@@ -101,12 +114,12 @@ func run() int {
 	}
 
 	opts.LanguageMap = make(ctags.LanguageMap)
-	for _, mapping := range strings.Split(*languageMap, ",") {
+	for mapping := range strings.SplitSeq(*languageMap, ",") {
 		m := strings.Split(mapping, ":")
 		if len(m) != 2 {
 			continue
 		}
-		opts.LanguageMap[m[0]] = ctags.StringToParser(m[1])
+		opts.LanguageMap[languages.NormalizeLanguage(m[0])] = ctags.StringToParser(m[1])
 	}
 
 	if heapProfileTrigger := os.Getenv("ZOEKT_HEAP_PROFILE_TRIGGER"); heapProfileTrigger != "" {
@@ -121,7 +134,6 @@ func run() int {
 	profiler.Init("zoekt-git-index")
 	exitStatus := 0
 	for dir, name := range gitRepos {
-		opts.RepositoryDescription.Name = name
 		gitOpts := gitindex.Options{
 			BranchPrefix:                      *branchPrefix,
 			Incremental:                       *incremental,
@@ -132,6 +144,9 @@ func run() int {
 			Branches:                          branches,
 			RepoDir:                           dir,
 			DeltaShardNumberFallbackThreshold: *deltaShardNumberFallbackThreshold,
+		}
+		if gitOpts.BuildOptions.RepositoryDescription.Name == "" {
+			gitOpts.BuildOptions.RepositoryDescription.Name = name
 		}
 
 		if _, err := gitindex.IndexGitRepo(gitOpts); err != nil {

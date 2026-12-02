@@ -94,10 +94,18 @@ func TestParseQuery(t *testing.T) {
 
 		{"lang:c++", &Language{"C++"}},
 		{"lang:cpp", &Language{"C++"}},
+		{"lang:mathematica", &Language{"Mathematica"}},
+		{"lang:\"Wolfram Language\"", &Language{"Mathematica"}},
 		{"sym:pqr", &Symbol{&Substring{Pattern: "pqr"}}},
+		{"(sym:pqr)", &Symbol{&Substring{Pattern: "pqr"}}},
+		{"((sym:pqr))", &Symbol{&Substring{Pattern: "pqr"}}},
+		{"(-sym:pqr)", &Not{&Symbol{&Substring{Pattern: "pqr"}}}},
 		{"sym:Pqr", &Symbol{&Substring{Pattern: "Pqr", CaseSensitive: true}}},
 		{"sym:.*", &Symbol{&Regexp{Regexp: mustParseRE(".*")}}},
 		{"sym:a(b|d)e", &Symbol{&Regexp{Regexp: mustParseRE("a[bd]e")}}},
+		{"(file:helpers\\.go)", &Substring{Pattern: "helpers.go", FileName: true}},
+		{"(repo:go)", &Repo{regexp.MustCompile("go")}},
+		{"-(file:helpers\\.go)", &Not{&Substring{Pattern: "helpers.go", FileName: true}}},
 
 		// case
 		{"abc case:yes", &Substring{Pattern: "abc", CaseSensitive: true}},
@@ -108,11 +116,33 @@ func TestParseQuery(t *testing.T) {
 			&Substring{Pattern: "abc", CaseSensitive: true},
 			&Not{Child: &Substring{Pattern: "def", FileName: true, CaseSensitive: true}},
 		)},
+		{"(foo case:yes) bar", NewAnd(
+			&Substring{Pattern: "foo", CaseSensitive: true},
+			&Substring{Pattern: "bar"},
+		)},
+		{"(case:yes foo) bar", NewAnd(
+			&Substring{Pattern: "foo", CaseSensitive: true},
+			&Substring{Pattern: "bar"},
+		)},
+		{"(case:yes foo (bar))", NewAnd(
+			&Substring{Pattern: "foo", CaseSensitive: true},
+			&Substring{Pattern: "bar", CaseSensitive: true},
+		)},
+		{"case:auto (foo case:yes) bar", NewAnd(
+			&Substring{Pattern: "foo", CaseSensitive: true},
+			&Substring{Pattern: "bar"},
+		)},
+		{"case:yes (foo case:no) bar", NewAnd(
+			&Substring{Pattern: "foo"},
+			&Substring{Pattern: "bar", CaseSensitive: true},
+		)},
 
 		// type
 		{"type:repo abc", &Type{Type: TypeRepo, Child: &Substring{Pattern: "abc"}}},
 		{"type:file abc def", &Type{Type: TypeFileName, Child: NewAnd(&Substring{Pattern: "abc"}, &Substring{Pattern: "def"})}},
+		{"type:repo foo or bar", &Type{Type: TypeRepo, Child: NewOr(&Substring{Pattern: "foo"}, &Substring{Pattern: "bar"})}},
 		{"(type:repo abc) def", NewAnd(&Type{Type: TypeRepo, Child: &Substring{Pattern: "abc"}}, &Substring{Pattern: "def"})},
+		{"-(type:repo abc)", &Not{&Type{Type: TypeRepo, Child: &Substring{Pattern: "abc"}}}},
 
 		// errors.
 		{"--", nil},
@@ -124,6 +154,11 @@ func TestParseQuery(t *testing.T) {
 		{"abc or", nil},
 		{"or abc", nil},
 		{"def or or abc", nil},
+		{"type:repo or", nil},
+		{"or type:repo", nil},
+		{"-case:yes abc", nil},
+		{"abc (-case:no def)", nil},
+		{"-type:repo abc", nil},
 
 		// unbalanced parentheses
 		{"(", nil},
@@ -146,6 +181,10 @@ func TestParseQuery(t *testing.T) {
 		// whitespace
 		{"  (  )  ", &Const{Value: true}},
 		{"  ( foo )  ", &Substring{Pattern: "foo"}},
+		{"foo\nbar", NewAnd(&Substring{Pattern: "foo"}, &Substring{Pattern: "bar"})},
+		{"foo\n", &Substring{Pattern: "foo"}},
+		{"(foo\nbar)", NewAnd(&Substring{Pattern: "foo"}, &Substring{Pattern: "bar"})},
+		{"foo\r\nbar", NewAnd(&Substring{Pattern: "foo"}, &Substring{Pattern: "bar"})},
 	} {
 		got, err := Parse(c.in)
 		if (c.want == nil) != (err != nil) {
@@ -169,6 +208,8 @@ func TestTokenize(t *testing.T) {
 		{"file:bla", tokFile, "bla"},
 		{"file:bla ", tokFile, "bla"},
 		{"f:bla ", tokFile, "bla"},
+		{"(file:bla)", tokParenOpen, "("},
+		{"(sym:bla)", tokParenOpen, "("},
 		{"(abc def) ", tokParenOpen, "("},
 		{"(abcdef)", tokText, "(abcdef)"},
 		{"(abc)(de)", tokText, "(abc)(de)"},

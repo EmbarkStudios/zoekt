@@ -6,10 +6,8 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,16 +18,13 @@ import (
 
 	"github.com/sourcegraph/zoekt"
 	"github.com/sourcegraph/zoekt/index"
+	"github.com/sourcegraph/zoekt/internal/testutil"
 	"github.com/sourcegraph/zoekt/query"
 	"github.com/sourcegraph/zoekt/search"
 )
 
 func TestMain(m *testing.M) {
-	flag.Parse()
-	if !testing.Verbose() {
-		log.SetOutput(io.Discard)
-	}
-	os.Exit(m.Run())
+	testutil.Main(m)
 }
 
 var modTime = time.Date(2024, 9, 26, 0, 0, 0, 0, time.UTC)
@@ -251,11 +246,77 @@ func testLatestCommitDate(t *testing.T, format string) {
 	f, err := os.Open(indexDir)
 	require.NoError(t, err)
 
-	indexFiles, err := f.Readdirnames(1)
+	indexFiles, _ := f.Readdirnames(1)
 	require.Len(t, indexFiles, 1)
 
 	repos, _, err := index.ReadMetadataPath(filepath.Join(indexDir, indexFiles[0]))
 	require.NoError(t, err)
 	require.Len(t, repos, 1)
 	require.True(t, repos[0].LatestCommitDate.Equal(modTime))
+}
+
+func TestIndexEmptyArchive(t *testing.T) {
+	for _, format := range []string{"tar", "tgz"} {
+		t.Run(format, func(t *testing.T) {
+			archive := filepath.Join(t.TempDir(), "archive")
+			f, err := os.Create(archive)
+			require.NoError(t, err)
+			require.NoError(t, writeArchive(f, format, nil))
+			require.NoError(t, f.Close())
+
+			indexDir := t.TempDir()
+			opts := Options{Archive: archive, Name: "repo", Branch: "master"}
+			require.NoError(t, Index(opts, index.Options{IndexDir: indexDir}))
+
+			shards, err := filepath.Glob(filepath.Join(indexDir, "*.zoekt"))
+			require.NoError(t, err)
+			require.Len(t, shards, 1)
+		})
+	}
+}
+
+// TestIndexTruncatedArchive tests that a read error after a shard was staged
+// leaves no temporary shard behind.
+func TestIndexTruncatedArchive(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "archive.tar")
+	f, err := os.Create(archive)
+	require.NoError(t, err)
+	require.NoError(t, writeArchive(f, "tar", map[string]string{"a": "aaaa", "b": "bbbb"}))
+	// Cut the archive inside the second file's body: header, padded body, header.
+	require.NoError(t, f.Truncate(3*512+2))
+	require.NoError(t, f.Close())
+
+	indexDir := t.TempDir()
+	opts := Options{Archive: archive, Name: "repo", Branch: "master"}
+	// ShardMax: 1 stages the first file as a shard before the second fails to read.
+	err = Index(opts, index.Options{IndexDir: indexDir, ShardMax: 1, Parallelism: 1, DisableCTags: true})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	entries, err := os.ReadDir(indexDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// TestIndexIncrementallyWithoutCommit tests that an incremental build without
+// a commit indexes the archive again, since nothing tells whether it changed.
+func TestIndexIncrementallyWithoutCommit(t *testing.T) {
+	indexDir := t.TempDir()
+	archive := filepath.Join(t.TempDir(), "archive.tar")
+	for _, content := range []string{"old content\n", "new content\n"} {
+		f, err := os.Create(archive)
+		require.NoError(t, err)
+		require.NoError(t, writeArchive(f, "tar", map[string]string{"file.txt": content}))
+		require.NoError(t, f.Close())
+
+		opts := Options{Incremental: true, Archive: archive, Name: "repo", Branch: "main"}
+		require.NoError(t, Index(opts, index.Options{IndexDir: indexDir, DisableCTags: true}))
+
+		ss, err := search.NewDirectorySearcher(indexDir)
+		require.NoError(t, err)
+		result, err := ss.Search(context.Background(), &query.Const{Value: true}, &zoekt.SearchOptions{Whole: true})
+		ss.Close()
+		require.NoError(t, err)
+		require.Len(t, result.Files, 1)
+		require.Equal(t, content, string(result.Files[0].Content))
+	}
 }

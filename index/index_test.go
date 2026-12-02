@@ -46,6 +46,8 @@ func clearScores(r *zoekt.SearchResult) {
 	}
 }
 
+// Copy of shardtest.Builder: internal tests of package index cannot import
+// internal/shardtest, since it imports index.
 func testShardBuilder(tb testing.TB, repo *zoekt.Repository, docs ...Document) *ShardBuilder {
 	tb.Helper()
 
@@ -66,7 +68,7 @@ func testShardBuilder(tb testing.TB, repo *zoekt.Repository, docs ...Document) *
 func testShardBuilderCompound(t *testing.T, repos []*zoekt.Repository, docs [][]Document) *ShardBuilder {
 	t.Helper()
 
-	b := newShardBuilder()
+	b := newShardBuilder(0)
 	b.indexFormatVersion = NextIndexFormatVersion
 
 	if len(repos) != len(docs) {
@@ -95,6 +97,147 @@ func TestBoundary(t *testing.T) {
 	if len(res.Files) > 0 {
 		t.Fatalf("got %v, want no matches", res.Files)
 	}
+}
+
+func TestSearchPanicsOnCorruptRuneOffset(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		fileName      bool
+		caseSensitive bool
+	}{
+		{name: "content case sensitive", caseSensitive: true},
+		{name: "content case insensitive"},
+		{name: "filename case sensitive", fileName: true, caseSensitive: true},
+		{name: "filename case insensitive", fileName: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := strings.Repeat("é", runeOffsetFrequency)
+			var docs []Document
+			if tc.fileName {
+				docs = []Document{
+					{Name: first, Content: []byte("first")},
+					{Name: "prefixneedle", Content: []byte("second")},
+				}
+			} else {
+				docs = []Document{
+					{Name: "first", Content: []byte(first)},
+					{Name: "second", Content: []byte("prefixneedle")},
+				}
+			}
+
+			searcher := searcherForTest(t, testShardBuilder(t, nil, docs...))
+			d := searcher.(*indexData)
+			corrupt := runeOffsetMap{{runeOffset: runeOffsetFrequency, byteOffset: 0}}
+			if tc.fileName {
+				d.fileNameRuneOffsets = corrupt
+			} else {
+				d.runeOffsets = corrupt
+			}
+
+			pattern := "NEEDLE"
+			if tc.caseSensitive {
+				pattern = "needle"
+			}
+			panicText := searchPanic(t, searcher, &query.Substring{
+				Pattern:       pattern,
+				FileName:      tc.fileName,
+				CaseSensitive: tc.caseSensitive,
+			})
+			if !strings.Contains(panicText, "before file start") || !strings.Contains(panicText, "document 1") {
+				t.Fatalf("Search panic = %q, want contextual before-file-start corruption", panicText)
+			}
+		})
+	}
+}
+
+func TestSearchPanicsOnMatchPastDocumentEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		fileName      bool
+		caseSensitive bool
+	}{
+		{name: "content case sensitive", caseSensitive: true},
+		{name: "content case insensitive"},
+		{name: "filename case sensitive", fileName: true, caseSensitive: true},
+		{name: "filename case insensitive", fileName: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := Document{Name: "prefixneedle", Content: []byte("prefixneedle")}
+			searcher := searcherForTest(t, testShardBuilder(t, nil, doc))
+			d := searcher.(*indexData)
+			if tc.fileName {
+				d.fileNameIndex[1]--
+			} else {
+				d.boundaries[1]--
+			}
+
+			pattern := "NEEDLE"
+			if tc.caseSensitive {
+				pattern = "needle"
+			}
+			panicText := searchPanic(t, searcher, &query.Substring{
+				Pattern:       pattern,
+				FileName:      tc.fileName,
+				CaseSensitive: tc.caseSensitive,
+			})
+			if (!strings.Contains(panicText, "beyond") && !strings.Contains(panicText, "exceeds")) || !strings.Contains(panicText, "document 0") {
+				t.Fatalf("Search panic = %q, want contextual match-span corruption", panicText)
+			}
+		})
+	}
+}
+
+func TestSearchCaseSensitiveReplacementCharacter(t *testing.T) {
+	// The index stores an invalid UTF-8 byte, like the Latin-1 "é" below, as
+	// U+FFFD. A pattern with U+FFFD therefore finds it as a candidate, and the
+	// match is shorter than the pattern's bytes. Case-insensitive search
+	// already compares runes and finds it.
+	for _, tc := range []struct {
+		name     string
+		content  string
+		fileName bool
+	}{
+		{name: "content at end of file", content: "Caf\xe9"},
+		{name: "content mid file", content: "Caf\xe9 au lait"},
+		{name: "filename", fileName: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := Document{Name: "menu.txt", Content: []byte(tc.content)}
+			if tc.fileName {
+				doc = Document{Name: "Caf\xe9", Content: []byte("menu")}
+			}
+			b := testShardBuilder(t, nil, doc)
+			for _, caseSensitive := range []bool{false, true} {
+				q := &query.Substring{Pattern: "Caf\uFFFD", Content: !tc.fileName, FileName: tc.fileName, CaseSensitive: caseSensitive}
+				res := searchForTest(t, b, q)
+				if len(res.Files) != 1 || len(res.Files[0].LineMatches) != 1 {
+					t.Fatalf("%s: got %d files, want 1", q, len(res.Files))
+				}
+				frags := res.Files[0].LineMatches[0].LineFragments
+				if len(frags) != 1 || frags[0].Offset != 0 || frags[0].MatchLength != 4 {
+					t.Fatalf("%s: got fragments %+v, want one 4 byte match at 0", q, frags)
+				}
+			}
+		})
+	}
+}
+
+func searchPanic(t *testing.T, searcher zoekt.Searcher, q query.Q) string {
+	t.Helper()
+	var recovered any
+	var res *zoekt.SearchResult
+	var err error
+	func() {
+		defer func() { recovered = recover() }()
+		res, err = searcher.Search(context.Background(), q, &zoekt.SearchOptions{})
+	}()
+	if recovered == nil {
+		if err != nil {
+			t.Fatalf("Search returned error instead of panicking: %v", err)
+		}
+		t.Fatalf("Search returned result %#v without a corruption panic", res)
+	}
+	return fmt.Sprint(recovered)
 }
 
 func TestDocSectionInvalid(t *testing.T) {
@@ -184,6 +327,8 @@ func TestEmptyIndex(t *testing.T) {
 	}
 }
 
+// Copy of shardtest.IndexFile: internal tests of package index cannot import
+// internal/shardtest, since it imports index.
 type memSeeker struct {
 	data []byte
 }
@@ -304,6 +449,8 @@ func searchForTest(t *testing.T, b *ShardBuilder, q query.Q, o ...zoekt.SearchOp
 	return res
 }
 
+// Copy of shardtest.Searcher: internal tests of package index cannot import
+// internal/shardtest, since it imports index.
 func searcherForTest(t testing.TB, b *ShardBuilder) zoekt.Searcher {
 	var buf bytes.Buffer
 	if err := b.Write(&buf); err != nil {
@@ -317,6 +464,43 @@ func searcherForTest(t testing.TB, b *ShardBuilder) zoekt.Searcher {
 	}
 
 	return searcher
+}
+
+func TestSearchTypeQuery(t *testing.T) {
+	searcher := searcherForTest(t, testShardBuilder(t, nil,
+		Document{Name: "foo.go", Content: []byte("func foo() {}")},
+	))
+	defer searcher.Close()
+
+	for _, tc := range []struct {
+		q         string
+		wantFiles int
+		wantErr   bool
+	}{
+		{q: "type:file foo", wantFiles: 1},
+		{q: "type:filematch foo", wantFiles: 1},
+		{q: "type:repo foo", wantErr: true},
+	} {
+		t.Run(tc.q, func(t *testing.T) {
+			q, err := query.Parse(tc.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := searcher.Search(context.Background(), q, &zoekt.SearchOptions{})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("want error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Files) != tc.wantFiles {
+				t.Fatalf("got %d files, want %d", len(res.Files), tc.wantFiles)
+			}
+		})
+	}
 }
 
 func TestCaseFold(t *testing.T) {
@@ -674,7 +858,7 @@ func TestNegativeMatchesOnlyShortcut(t *testing.T) {
 				Pattern: "appel",
 			}}))
 
-		if sres.Stats.FilesConsidered != 1 {
+		if sres.FilesConsidered != 1 {
 			t.Errorf("got %#v, want FilesConsidered: 1", sres.Stats)
 		}
 	})
@@ -688,7 +872,7 @@ func TestNegativeMatchesOnlyShortcut(t *testing.T) {
 				Pattern: "appel",
 			}}), chunkOpts)
 
-		if sres.Stats.FilesConsidered != 1 {
+		if sres.FilesConsidered != 1 {
 			t.Errorf("got %#v, want FilesConsidered: 1", sres.Stats)
 		}
 	})
@@ -975,7 +1159,7 @@ func TestSearchMatchAllRegexp(t *testing.T) {
 		sres := searchForTest(t, b, &query.Regexp{Regexp: mustParseRE(".")})
 
 		matches := sres.Files
-		if len(matches) != 2 || sres.Stats.MatchCount != 2 {
+		if len(matches) != 2 || sres.MatchCount != 2 {
 			t.Fatalf("got %v, want 2 matches", matches)
 		}
 		if len(matches[0].LineMatches[0].Line) != 4 || len(matches[1].LineMatches[0].Line) != 4 {
@@ -987,13 +1171,136 @@ func TestSearchMatchAllRegexp(t *testing.T) {
 		sres := searchForTest(t, b, &query.Regexp{Regexp: mustParseRE(".")}, chunkOpts)
 
 		matches := sres.Files
-		if len(matches) != 2 || sres.Stats.MatchCount != 8 {
+		if len(matches) != 2 || sres.MatchCount != 8 {
 			t.Fatalf("got %v, want 2 matches", matches)
 		}
 		if len(matches[0].ChunkMatches[0].Content) != 4 || len(matches[1].ChunkMatches[0].Content) != 4 {
 			t.Fatalf("want 4 chars in every file, got %#v", matches)
 		}
 	})
+}
+
+func TestSearchBoundedRepeatRegexp(t *testing.T) {
+	b := testShardBuilder(t, nil,
+		Document{Name: "match", Content: []byte("foo and bar")},
+		Document{Name: "nomatch", Content: []byte("bar and foo")})
+
+	q, err := query.Parse(`foo.{0,500}bar`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sres := searchForTest(t, b, q)
+	if len(sres.Files) != 1 || sres.Files[0].FileName != "match" {
+		t.Fatalf("got %v, want only file \"match\"", sres.Files)
+	}
+}
+
+func TestSearchBM25ScoresAreDeterministic(t *testing.T) {
+	searcher := searcherForTest(t, testShardBuilder(t, nil,
+		Document{Name: "a.txt", Content: []byte("alpha beta beta gamma gamma gamma delta delta delta delta\n")},
+		// same term frequencies as a.txt, in a different order
+		Document{Name: "b.txt", Content: []byte("delta delta delta delta gamma gamma gamma beta beta alpha\n")},
+		// a longer file, so the average file length differs from that of a.txt and b.txt
+		Document{Name: "c.txt", Content: bytes.Repeat([]byte("lorem ipsum\n"), 20)},
+	))
+	defer searcher.Close()
+
+	q, err := query.Parse("alpha or beta or gamma or delta")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fileScores := map[float64]bool{}
+	lineScores := map[float64]bool{}
+	for range 200 {
+		res, err := searcher.Search(context.Background(), q, &zoekt.SearchOptions{UseBM25Scoring: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Files) != 2 {
+			t.Fatalf("got %d files, want 2", len(res.Files))
+		}
+		for _, fm := range res.Files {
+			fileScores[fm.Score] = true
+			lineScores[fm.LineMatches[0].Score] = true
+		}
+	}
+	if len(fileScores) != 1 || len(lineScores) != 1 {
+		t.Fatalf("got %d distinct file scores and %d distinct line scores, want 1 each", len(fileScores), len(lineScores))
+	}
+}
+
+// A regexp tree can be valid while its string form is not: Simplify expands
+// a{1,501} into nesting deeper than Go's parser allows. Search must return
+// an error for such a query instead of panicking.
+func TestSearchUncompilableRegexp(t *testing.T) {
+	re, err := syntax.Parse("a{1,501}", syntax.Perl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re = re.Simplify()
+
+	searcher := searcherForTest(t, testShardBuilder(t, nil, Document{Name: "f", Content: []byte("aaa")}))
+	for name, q := range map[string]query.Q{
+		"content": &query.Regexp{Regexp: re, Content: true},
+		"file":    &query.Regexp{Regexp: re, FileName: true},
+		"sym":     &query.Symbol{Expr: &query.Regexp{Regexp: re}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := searcher.Search(context.Background(), q, &zoekt.SearchOptions{}); err == nil {
+				t.Fatal("want error")
+			}
+		})
+	}
+}
+
+func TestSearchBM25AverageFileLength(t *testing.T) {
+	filler := strings.Repeat("lorem ipsum\n", 10)
+	one := Document{Name: "one", Content: []byte("needle\n" + filler)}
+	two := Document{Name: "two", Content: []byte("needle needle\n" + filler[:len(filler)-7])}
+	big := Document{Name: "big", Content: []byte(strings.Repeat(filler, 50))}
+	small := Document{Name: "small", Content: []byte("short\n")}
+
+	totalBytes := len(one.Content) + len(two.Content) + len(big.Content) + 5*len(small.Content)
+	avg := float64(totalBytes) / 8
+
+	scores := func(opts zoekt.SearchOptions, shards ...*ShardBuilder) map[string]float64 {
+		t.Helper()
+		opts.UseBM25Scoring = true
+		got := map[string]float64{}
+		for _, b := range shards {
+			res, err := searcherForTest(t, b).Search(context.Background(), &query.Substring{Pattern: "needle"}, &opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, fm := range res.Files {
+				got[fm.FileName] = fm.Score
+			}
+		}
+		return got
+	}
+
+	// The same files in one shard, and split so that "one" shares a shard
+	// with a long file and "two" with short files.
+	oneShard := scores(zoekt.SearchOptions{},
+		testShardBuilder(t, nil, one, two, big, small, small, small, small, small))
+	split := func(opts zoekt.SearchOptions) map[string]float64 {
+		return scores(opts,
+			testShardBuilder(t, nil, one, big),
+			testShardBuilder(t, nil, two, small, small, small, small, small))
+	}
+
+	if got := split(zoekt.SearchOptions{}); got["two"] >= got["one"] {
+		t.Fatalf("expected per-shard averages to rank one above two, got %v", got)
+	}
+
+	got := split(zoekt.SearchOptions{BM25AverageFileLength: avg})
+	if diff := cmp.Diff(oneShard, got, cmpopts.EquateApprox(0, 1e-9)); diff != "" {
+		t.Fatalf("split scores differ from one shard scores (-want +got):\n%s", diff)
+	}
+	if got["two"] <= got["one"] {
+		t.Fatalf("want two ranked above one, got %v", got)
+	}
 }
 
 func TestSearchBM25MatchScores(t *testing.T) {
@@ -1208,9 +1515,9 @@ func TestDocumentOrder(t *testing.T) {
 func TestBranchMask(t *testing.T) {
 	b := testShardBuilder(t, &zoekt.Repository{
 		Branches: []zoekt.RepositoryBranch{
-			{"master", "v-master"},
-			{"stable", "v-stable"},
-			{"bonzai", "v-bonzai"},
+			{Name: "master", Version: "v-master"},
+			{Name: "stable", Version: "v-stable"},
+			{Name: "bonzai", Version: "v-bonzai"},
 		},
 	}, Document{Name: "f1", Content: []byte("needle"), Branches: []string{"master"}},
 		Document{Name: "f2", Content: []byte("needle"), Branches: []string{"stable", "master"}},
@@ -1263,7 +1570,7 @@ func TestBranchLimit(t *testing.T) {
 		for i := range limit {
 			s := fmt.Sprintf("b%d", i)
 			r.Branches = append(r.Branches, zoekt.RepositoryBranch{
-				s, "v-" + s,
+				Name: s, Version: "v-" + s,
 			})
 		}
 		_, err := NewShardBuilder(r)
@@ -1279,8 +1586,8 @@ func TestBranchReport(t *testing.T) {
 	branches := []string{"stable", "master"}
 	b := testShardBuilder(t, &zoekt.Repository{
 		Branches: []zoekt.RepositoryBranch{
-			{"stable", "vs"},
-			{"master", "vm"},
+			{Name: "stable", Version: "vs"},
+			{Name: "master", Version: "vm"},
 		},
 	},
 		Document{Name: "f2", Content: []byte("needle"), Branches: branches})
@@ -1317,8 +1624,8 @@ func TestBranchReport(t *testing.T) {
 func TestBranchVersions(t *testing.T) {
 	b := testShardBuilder(t, &zoekt.Repository{
 		Branches: []zoekt.RepositoryBranch{
-			{"stable", "v-stable"},
-			{"master", "v-master"},
+			{Name: "stable", Version: "v-stable"},
+			{Name: "master", Version: "v-master"},
 		},
 	}, Document{Name: "f2", Content: []byte("needle"), Branches: []string{"master"}})
 
@@ -1349,6 +1656,70 @@ func TestBranchVersions(t *testing.T) {
 			t.Fatalf("got file %#v, want version 'v-master'", f)
 		}
 	})
+}
+
+func TestBranchVersionMatchesQuery(t *testing.T) {
+	const repoID = 42
+	b := testShardBuilder(t, &zoekt.Repository{
+		ID: repoID,
+		Branches: []zoekt.RepositoryBranch{
+			{Name: "master", Version: "v-master"},
+			{Name: "stable", Version: "v-stable"},
+		},
+	}, Document{
+		Name:     "shared",
+		Content:  []byte("needle"),
+		Branches: []string{"master", "stable"},
+	})
+
+	tests := []struct {
+		name         string
+		query        query.Q
+		wantVersion  string
+		wantBranches []string
+	}{
+		{
+			name:         "no branch query",
+			query:        &query.Substring{Pattern: "needle"},
+			wantVersion:  "v-master",
+			wantBranches: []string{"master", "stable"},
+		},
+		{
+			name: "branch query",
+			query: query.NewAnd(
+				&query.Substring{Pattern: "needle"},
+				&query.Branch{Pattern: "stable", Exact: true},
+			),
+			wantVersion:  "v-stable",
+			wantBranches: []string{"stable"},
+		},
+		{
+			name: "branches repos query",
+			query: query.NewAnd(
+				&query.Substring{Pattern: "needle"},
+				query.NewSingleBranchesRepos("stable", repoID),
+			),
+			wantVersion:  "v-stable",
+			wantBranches: []string{"stable"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sres := searchForTest(t, b, tt.query)
+			if len(sres.Files) != 1 {
+				t.Fatalf("got %v, want 1 result", sres.Files)
+			}
+
+			f := sres.Files[0]
+			if f.Version != tt.wantVersion {
+				t.Errorf("got version %q, want %q", f.Version, tt.wantVersion)
+			}
+			if diff := cmp.Diff(tt.wantBranches, f.Branches); diff != "" {
+				t.Errorf("branches mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func mustParseRE(s string) *syntax.Regexp {
@@ -1514,8 +1885,8 @@ func TestRepoName(t *testing.T) {
 			t.Fatalf("got %v, want 0 matches", sres.Files)
 		}
 
-		if sres.Stats.FilesConsidered > 0 {
-			t.Fatalf("got FilesConsidered %d, should have short circuited", sres.Stats.FilesConsidered)
+		if sres.FilesConsidered > 0 {
+			t.Fatalf("got FilesConsidered %d, should have short circuited", sres.FilesConsidered)
 		}
 
 		sres = searchForTest(t, b,
@@ -1541,8 +1912,8 @@ func TestRepoName(t *testing.T) {
 			t.Fatalf("got %v, want 0 matches", sres.Files)
 		}
 
-		if sres.Stats.FilesConsidered > 0 {
-			t.Fatalf("got FilesConsidered %d, should have short circuited", sres.Stats.FilesConsidered)
+		if sres.FilesConsidered > 0 {
+			t.Fatalf("got FilesConsidered %d, should have short circuited", sres.FilesConsidered)
 		}
 
 		sres = searchForTest(t, b,
@@ -1695,6 +2066,45 @@ func TestRegexpCaseFolding(t *testing.T) {
 
 	if len(res.Files) != 1 {
 		t.Fatalf("got %v, want one index", res.Files)
+	}
+
+	// A case-folded literal must not turn into a case-sensitive substring of
+	// its folded (upper case) runes.
+	for _, s := range []string{"(?i)gitiles", "(?i)GITILES"} {
+		q, err := query.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := searchForTest(t, b, q); len(res.Files) != 1 {
+			t.Errorf("%s: got %v, want one file", s, res.Files)
+		}
+	}
+}
+
+func TestRegexpUnicodeFold(t *testing.T) {
+	for _, tc := range []struct{ expr, subject string }{
+		{"case:no content:σσσ$", "σσς"},
+		{"case:yes file:(?i:sss){1}", "ssſ"},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			b := testShardBuilder(t, nil, Document{Name: tc.subject, Content: []byte(tc.subject)})
+			q, err := query.Parse(tc.expr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := searchForTest(t, b, q)
+			if len(res.Files) != 1 {
+				t.Fatalf("got %d files, want one matching %q", len(res.Files), tc.subject)
+			}
+			matches := res.Files[0].LineMatches
+			if len(matches) != 1 || len(matches[0].LineFragments) != 1 {
+				t.Fatalf("got line matches %v, want one fragment", matches)
+			}
+			f := matches[0].LineFragments[0]
+			if f.Offset != 0 || f.MatchLength != len(tc.subject) {
+				t.Errorf("got fragment %v, want [0,%d)", f, len(tc.subject))
+			}
+		})
 	}
 }
 
@@ -1987,9 +2397,10 @@ func TestListRepos(t *testing.T) {
 					Repos: []*zoekt.RepoListEntry{{
 						Repository: *repo,
 						Stats: zoekt.RepoStats{
-							Documents:    4,
-							ContentBytes: 68, // (15 bytes of content and 2 bytes of filename) x 4
-							Shards:       1,
+							Documents:        4,
+							ContentBytes:     68, // (15 bytes of content and 2 bytes of filename) x 4
+							FileContentBytes: 60,
+							Shards:           1,
 
 							NewLinesCount:              4,
 							DefaultBranchNewLinesCount: 2,
@@ -1997,10 +2408,11 @@ func TestListRepos(t *testing.T) {
 						},
 					}},
 					Stats: zoekt.RepoStats{
-						Repos:        1,
-						Documents:    4,
-						ContentBytes: 68,
-						Shards:       1,
+						Repos:            1,
+						Documents:        4,
+						ContentBytes:     68,
+						FileContentBytes: 60,
+						Shards:           1,
 
 						NewLinesCount:              4,
 						DefaultBranchNewLinesCount: 2,
@@ -2062,8 +2474,9 @@ func TestListRepos(t *testing.T) {
 				Repos:                      1,
 				Shards:                     1,
 				Documents:                  4,
-				IndexBytes:                 412,
+				IndexBytes:                 340,
 				ContentBytes:               68,
+				FileContentBytes:           60,
 				NewLinesCount:              4,
 				DefaultBranchNewLinesCount: 2,
 				OtherBranchesNewLinesCount: 3,
@@ -2091,31 +2504,138 @@ func TestListRepos(t *testing.T) {
 func TestListReposByContent(t *testing.T) {
 	content := []byte("bla the needle")
 
-	b := testShardBuilder(t, &zoekt.Repository{
-		Name: "reponame",
-	},
-		Document{Name: "f1", Content: content},
-		Document{Name: "f2", Content: content})
+	for _, compound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compound=%t", compound), func(t *testing.T) {
+			var b *ShardBuilder
+			if compound {
+				b = testShardBuilderCompound(t, []*zoekt.Repository{{Name: "reponame"}, {Name: "other"}}, [][]Document{
+					{{Name: "f1", Content: content}, {Name: "f2", Content: content}},
+					{{Name: "f1", Content: []byte("other content")}},
+				})
+			} else {
+				b = testShardBuilder(t, &zoekt.Repository{Name: "reponame"},
+					Document{Name: "f1", Content: content},
+					Document{Name: "f2", Content: content})
+			}
+			searcher := searcherForTest(t, b)
+			defer searcher.Close()
+			q := &query.Substring{Pattern: "needle"}
+			res, err := searcher.List(context.Background(), q, nil)
+			if err != nil {
+				t.Fatalf("List(%v): %v", q, err)
+			}
+			if len(res.Repos) != 1 || res.Repos[0].Repository.Name != "reponame" {
+				t.Fatalf("got %v, want 1 matches", res)
+			}
+			if got := res.Repos[0].Stats.Shards; got != 1 {
+				t.Fatalf("got %d, want 1 shard", got)
+			}
+			q = &query.Substring{Pattern: "foo"}
+			res, err = searcher.List(context.Background(), q, nil)
+			if err != nil {
+				t.Fatalf("List(%v): %v", q, err)
+			}
+			if len(res.Repos) != 0 {
+				t.Fatalf("got %v, want 0 matches", res)
+			}
+		})
+	}
+}
 
-	searcher := searcherForTest(t, b)
+func TestListReposSameName(t *testing.T) {
+	var repos []*zoekt.Repository
+	var docs [][]Document
+	for i := range 3 {
+		label := fmt.Sprintf("repo%d", i)
+		repos = append(repos, &zoekt.Repository{
+			ID:       uint32(i),
+			Name:     "same-name",
+			Branches: []zoekt.RepositoryBranch{{Name: label}},
+			Metadata: map[string]string{"label": label},
+		})
+		docs = append(docs, []Document{{
+			Name:     "file",
+			Content:  []byte(label + "\n"),
+			Branches: []string{label},
+		}})
+	}
+	s := searcherForTest(t, testShardBuilderCompound(t, repos, docs))
+	defer s.Close()
+	all, err := s.List(context.Background(), &query.Const{Value: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i, repo := range repos {
+		label := repo.Branches[0].Name
+		for _, q := range []query.Q{
+			query.NewRepoIDs(repo.ID),
+			&query.Substring{Pattern: label},
+			&query.Branch{Pattern: label, Exact: true},
+			&query.Meta{Field: "label", Value: regexp.MustCompile("^" + label + "$")},
+			&query.And{Children: []query.Q{query.NewRepoIDs(repo.ID), &query.Substring{Pattern: label}}},
+		} {
+			for _, field := range []zoekt.RepoListField{zoekt.RepoListFieldRepos, zoekt.RepoListFieldReposMap} {
+				t.Run(fmt.Sprintf("%d/%s/%d", repo.ID, q, field), func(t *testing.T) {
+					got, err := s.List(context.Background(), q, &zoekt.ListOptions{Field: field})
+					if err != nil {
+						t.Fatal(err)
+					}
+					rle := all.Repos[i]
+					want := &zoekt.RepoList{Stats: rle.Stats}
+					want.Stats.Repos = 1
+					if field == zoekt.RepoListFieldRepos || repo.ID == 0 {
+						want.Repos = []*zoekt.RepoListEntry{rle}
+					} else {
+						want.ReposMap = zoekt.ReposMap{repo.ID: {
+							HasSymbols:    rle.Repository.HasSymbols,
+							Branches:      rle.Repository.Branches,
+							IndexTimeUnix: rle.IndexMetadata.IndexTime.Unix(),
+						}}
+					}
+					if !cmp.Equal(want, got, cmpopts.EquateEmpty(), cmpopts.IgnoreFields(zoekt.Repository{}, "priority")) {
+						t.Errorf("List(%v) returned %d Repos, %d ReposMap, stats %+v; want ID %d, stats %+v", q, len(got.Repos), len(got.ReposMap), got.Stats, repo.ID, want.Stats)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestListReposByContentCompound checks that List reports every repository of
+// a compound shard that has a match, however many matches the repositories
+// before it have. type:repo sub-queries are evaluated with List.
+func TestListReposByContentCompound(t *testing.T) {
+	// 101 repositories whose first file has 1000 matches each, so the matches
+	// before the last repository add up to 100,000, the default
+	// ShardMaxMatchCount.
+	const repoCount = 101
+	content := []byte(strings.Repeat("needle\n", 1000))
+	var repos []*zoekt.Repository
+	var docs [][]Document
+	for i := range repoCount {
+		repos = append(repos, &zoekt.Repository{Name: fmt.Sprintf("repo%03d", i), ID: uint32(i + 1)})
+		docs = append(docs, []Document{{Name: "f1", Content: content}})
+	}
+
+	searcher := searcherForTest(t, testShardBuilderCompound(t, repos, docs))
 	q := &query.Substring{Pattern: "needle"}
 	res, err := searcher.List(context.Background(), q, nil)
 	if err != nil {
 		t.Fatalf("List(%v): %v", q, err)
 	}
-	if len(res.Repos) != 1 || res.Repos[0].Repository.Name != "reponame" {
-		t.Fatalf("got %v, want 1 matches", res)
-	}
-	if got := res.Repos[0].Stats.Shards; got != 1 {
-		t.Fatalf("got %d, want 1 shard", got)
-	}
-	q = &query.Substring{Pattern: "foo"}
-	res, err = searcher.List(context.Background(), q, nil)
-	if err != nil {
-		t.Fatalf("List(%v): %v", q, err)
-	}
-	if len(res.Repos) != 0 {
-		t.Fatalf("got %v, want 0 matches", res)
+	if len(res.Repos) != repoCount {
+		listed := map[string]bool{}
+		for _, r := range res.Repos {
+			listed[r.Repository.Name] = true
+		}
+		var missing []string
+		for _, r := range repos {
+			if !listed[r.Name] {
+				missing = append(missing, r.Name)
+			}
+		}
+		t.Fatalf("listed %d of %d repositories, missing %v", len(res.Repos), repoCount, missing)
 	}
 }
 
@@ -2144,7 +2664,7 @@ func TestMetadata(t *testing.T) {
 }
 
 func TestRepoWithMetadata(t *testing.T) {
-	sb := newShardBuilder()
+	sb := newShardBuilder(0)
 	sb.repoList = []zoekt.Repository{
 		{
 			Name:     "repo1",
@@ -2475,6 +2995,62 @@ func TestUnicodeFileStartOffsets(t *testing.T) {
 	}
 }
 
+func TestSearchFourByteUTF8(t *testing.T) {
+	for _, prefix := range []string{
+		strings.Repeat("😀", 74) + "ab😀",
+		strings.Repeat("😀", 76),
+	} {
+		content := []byte(prefix + "needle")
+		b := testShardBuilder(t, nil, Document{
+			Name:    "utf8",
+			Content: content,
+			Symbols: []DocumentSection{{uint32(len(prefix)), uint32(len(content))}},
+		})
+		searcher := searcherForTest(t, b)
+		t.Cleanup(searcher.Close)
+		for _, q := range []query.Q{
+			&query.Substring{Pattern: "needle", Content: true, CaseSensitive: true},
+			&query.Substring{Pattern: "NEEDLE", Content: true},
+			&query.Regexp{Regexp: mustParseRE("need.e"), Content: true, CaseSensitive: true},
+			&query.Symbol{Expr: &query.Substring{Pattern: "needle", CaseSensitive: true}},
+		} {
+			for _, chunks := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%d/%s/chunks=%t", len(prefix), q, chunks), func(t *testing.T) {
+					defer func() {
+						if recovered := recover(); recovered != nil {
+							t.Errorf("Search panicked for valid UTF-8: %v", recovered)
+						}
+					}()
+					res, err := searcher.Search(context.Background(), q, &zoekt.SearchOptions{ChunkMatches: chunks})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(res.Files) != 1 {
+						t.Fatalf("Search found %d files; want 1", len(res.Files))
+					}
+					var offset, size uint32
+					if chunks {
+						if len(res.Files[0].ChunkMatches) != 1 || len(res.Files[0].ChunkMatches[0].Ranges) != 1 {
+							t.Fatalf("Search returned chunks %v; want one match", res.Files[0].ChunkMatches)
+						}
+						r := res.Files[0].ChunkMatches[0].Ranges[0]
+						offset, size = r.Start.ByteOffset, r.End.ByteOffset-r.Start.ByteOffset
+					} else {
+						if len(res.Files[0].LineMatches) != 1 || len(res.Files[0].LineMatches[0].LineFragments) != 1 {
+							t.Fatalf("Search returned lines %v; want one match", res.Files[0].LineMatches)
+						}
+						m := res.Files[0].LineMatches[0].LineFragments[0]
+						offset, size = m.Offset, uint32(m.MatchLength)
+					}
+					if offset != uint32(len(prefix)) || size != uint32(len("needle")) {
+						t.Errorf("match offset/length = %d/%d, want %d/%d", offset, size, len(prefix), len("needle"))
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestLongFileUTF8(t *testing.T) {
 	needle := "neeedle"
 
@@ -2522,8 +3098,8 @@ func TestEstimateDocCount(t *testing.T) {
 				&query.Repo{Regexp: regexp.MustCompile("reponame")},
 			), zoekt.SearchOptions{
 				EstimateDocCount: true,
-			}); sres.Stats.ShardFilesConsidered != 2 {
-			t.Errorf("got FilesConsidered = %d, want 2", sres.Stats.FilesConsidered)
+			}); sres.ShardFilesConsidered != 2 {
+			t.Errorf("got FilesConsidered = %d, want 2", sres.FilesConsidered)
 		}
 		if sres := searchForTest(t, b,
 			query.NewAnd(
@@ -2531,8 +3107,8 @@ func TestEstimateDocCount(t *testing.T) {
 				&query.Repo{Regexp: regexp.MustCompile("nomatch")},
 			), zoekt.SearchOptions{
 				EstimateDocCount: true,
-			}); sres.Stats.ShardFilesConsidered != 0 {
-			t.Errorf("got FilesConsidered = %d, want 0", sres.Stats.FilesConsidered)
+			}); sres.ShardFilesConsidered != 0 {
+			t.Errorf("got FilesConsidered = %d, want 0", sres.FilesConsidered)
 		}
 	})
 
@@ -2544,8 +3120,8 @@ func TestEstimateDocCount(t *testing.T) {
 			), zoekt.SearchOptions{
 				EstimateDocCount: true,
 				ChunkMatches:     true,
-			}); sres.Stats.ShardFilesConsidered != 2 {
-			t.Errorf("got FilesConsidered = %d, want 2", sres.Stats.FilesConsidered)
+			}); sres.ShardFilesConsidered != 2 {
+			t.Errorf("got FilesConsidered = %d, want 2", sres.FilesConsidered)
 		}
 		if sres := searchForTest(t, b,
 			query.NewAnd(
@@ -2554,8 +3130,8 @@ func TestEstimateDocCount(t *testing.T) {
 			), zoekt.SearchOptions{
 				EstimateDocCount: true,
 				ChunkMatches:     true,
-			}); sres.Stats.ShardFilesConsidered != 0 {
-			t.Errorf("got FilesConsidered = %d, want 0", sres.Stats.FilesConsidered)
+			}); sres.ShardFilesConsidered != 0 {
+			t.Errorf("got FilesConsidered = %d, want 0", sres.FilesConsidered)
 		}
 	})
 }
@@ -2620,13 +3196,13 @@ func TestIOStats(t *testing.T) {
 		res := searchForTest(t, b, q)
 
 		// 4096 (content) + 2 (overhead: newlines or doc sections)
-		if got, want := res.Stats.ContentBytesLoaded, int64(4098); got != want {
+		if got, want := res.ContentBytesLoaded, int64(4098); got != want {
 			t.Errorf("got content I/O %d, want %d", got, want)
 		}
 
 		// 1024 entries, each 4 bytes apart. 4 fits into single byte
 		// delta encoded.
-		if got, want := res.Stats.IndexBytesLoaded, int64(1024); got != want {
+		if got, want := res.IndexBytesLoaded, int64(1024); got != want {
 			t.Errorf("got index I/O %d, want %d", got, want)
 		}
 	})
@@ -2636,13 +3212,13 @@ func TestIOStats(t *testing.T) {
 		res := searchForTest(t, b, q, chunkOpts)
 
 		// 4096 (content) + 2 (overhead: newlines or doc sections)
-		if got, want := res.Stats.ContentBytesLoaded, int64(4098); got != want {
+		if got, want := res.ContentBytesLoaded, int64(4098); got != want {
 			t.Errorf("got content I/O %d, want %d", got, want)
 		}
 
 		// 1024 entries, each 4 bytes apart. 4 fits into single byte
 		// delta encoded.
-		if got, want := res.Stats.IndexBytesLoaded, int64(1024); got != want {
+		if got, want := res.IndexBytesLoaded, int64(1024); got != want {
 			t.Errorf("got index I/O %d, want %d", got, want)
 		}
 	})
@@ -2652,13 +3228,13 @@ func TestIOStats(t *testing.T) {
 		res := searchForTest(t, b, q, zoekt.SearchOptions{UseBM25Scoring: true})
 
 		// 4096 (content) + 2 (overhead: newlines or doc sections)
-		if got, want := res.Stats.ContentBytesLoaded, int64(4098); got != want {
+		if got, want := res.ContentBytesLoaded, int64(4098); got != want {
 			t.Errorf("got content I/O %d, want %d", got, want)
 		}
 
 		// 1024 entries, each 4 bytes apart. 4 fits into single byte
 		// delta encoded.
-		if got, want := res.Stats.IndexBytesLoaded, int64(1024); got != want {
+		if got, want := res.IndexBytesLoaded, int64(1024); got != want {
 			t.Errorf("got index I/O %d, want %d", got, want)
 		}
 	})
@@ -2668,13 +3244,13 @@ func TestIOStats(t *testing.T) {
 		res := searchForTest(t, b, q, zoekt.SearchOptions{UseBM25Scoring: true, ChunkMatches: true})
 
 		// 4096 (content) + 2 (overhead: newlines or doc sections)
-		if got, want := res.Stats.ContentBytesLoaded, int64(4098); got != want {
+		if got, want := res.ContentBytesLoaded, int64(4098); got != want {
 			t.Errorf("got content I/O %d, want %d", got, want)
 		}
 
 		// 1024 entries, each 4 bytes apart. 4 fits into single byte
 		// delta encoded.
-		if got, want := res.Stats.IndexBytesLoaded, int64(1024); got != want {
+		if got, want := res.IndexBytesLoaded, int64(1024); got != want {
 			t.Errorf("got index I/O %d, want %d", got, want)
 		}
 	})
@@ -2744,7 +3320,7 @@ func TestAndOrUnicode(t *testing.T) {
 
 	b := testShardBuilder(t, &zoekt.Repository{
 		Name:     "name",
-		Branches: []zoekt.RepositoryBranch{{"master", "master-version"}},
+		Branches: []zoekt.RepositoryBranch{{Name: "master", Version: "master-version"}},
 	}, Document{
 		Name:    "f2",
 		Content: []byte("orange\u2318apple"),
@@ -2882,8 +3458,8 @@ func TestLangShortcut(t *testing.T) {
 		if len(res.Files) != 0 {
 			t.Fatalf("got %v, want 0 results", res.Files)
 		}
-		if res.Stats.IndexBytesLoaded > 0 {
-			t.Errorf("got matchBytesLoaded %d, want 0", res.Stats.IndexBytesLoaded)
+		if res.IndexBytesLoaded > 0 {
+			t.Errorf("got matchBytesLoaded %d, want 0", res.IndexBytesLoaded)
 		}
 	})
 
@@ -2892,8 +3468,8 @@ func TestLangShortcut(t *testing.T) {
 		if len(res.Files) != 0 {
 			t.Fatalf("got %v, want 0 results", res.Files)
 		}
-		if res.Stats.IndexBytesLoaded > 0 {
-			t.Errorf("got matchBytesLoaded %d, want 0", res.Stats.IndexBytesLoaded)
+		if res.IndexBytesLoaded > 0 {
+			t.Errorf("got matchBytesLoaded %d, want 0", res.IndexBytesLoaded)
 		}
 	})
 }
@@ -3054,6 +3630,20 @@ func TestSymbolSubstring(t *testing.T) {
 			t.Fatalf("got offset %d, end %d want 7, 10", m.Start.ByteOffset, m.End.ByteOffset)
 		}
 	})
+
+	t.Run("ShortSubstring", func(t *testing.T) {
+		q := &query.Symbol{
+			Expr: &query.Substring{Pattern: "la"},
+		}
+		res := searchForTest(t, b, q)
+		if len(res.Files) != 1 || len(res.Files[0].LineMatches) != 1 {
+			t.Fatalf("got %v, want 1 line in 1 file", res.Files)
+		}
+		m := res.Files[0].LineMatches[0].LineFragments[0]
+		if m.Offset != 8 || m.MatchLength != 2 {
+			t.Fatalf("got offset %d, size %d want 8 size 2", m.Offset, m.MatchLength)
+		}
+	})
 }
 
 func TestSymbolSubstringExact(t *testing.T) {
@@ -3171,6 +3761,83 @@ func TestSymbolRegexpPartial(t *testing.T) {
 			t.Fatalf("got match end %d, want 4", m.End.ByteOffset)
 		}
 	})
+}
+
+func TestSymbolRegexpAlternation(t *testing.T) {
+	tests := []struct {
+		name    string
+		query   string
+		content string
+		symbols []DocumentSection
+		offsets []uint32
+	}{
+		{
+			name:    "ASCII",
+			query:   "sym:(abc|def)",
+			content: "abc def abc def",
+			symbols: []DocumentSection{{8, 11}, {12, 15}},
+			offsets: []uint32{8, 12},
+		},
+		{
+			name:    "Unicode",
+			query:   "sym:(éa|êb)",
+			content: "éa êb éa êb",
+			symbols: []DocumentSection{{8, 11}, {12, 15}},
+			offsets: []uint32{8, 12},
+		},
+		{
+			name:    "matches outside symbols only",
+			query:   "sym:(abc|def)",
+			content: "abc def ghi jkl",
+			symbols: []DocumentSection{{8, 11}, {12, 15}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			q, err := query.Parse(tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := testShardBuilder(t, &zoekt.Repository{Name: "reponame"},
+				Document{
+					Name:    "f1",
+					Content: []byte(tt.content),
+					Symbols: tt.symbols,
+				},
+			)
+
+			t.Run("LineMatches", func(t *testing.T) {
+				res := searchForTest(t, b, q)
+				var got []uint32
+				for _, file := range res.Files {
+					for _, line := range file.LineMatches {
+						for _, fragment := range line.LineFragments {
+							got = append(got, fragment.Offset)
+						}
+					}
+				}
+				if diff := cmp.Diff(tt.offsets, got); diff != "" {
+					t.Fatalf("offsets mismatch (-want +got):\n%s", diff)
+				}
+			})
+
+			t.Run("ChunkMatches", func(t *testing.T) {
+				res := searchForTest(t, b, q, chunkOpts)
+				var got []uint32
+				for _, file := range res.Files {
+					for _, chunk := range file.ChunkMatches {
+						for _, r := range chunk.Ranges {
+							got = append(got, r.Start.ByteOffset)
+						}
+					}
+				}
+				if diff := cmp.Diff(tt.offsets, got); diff != "" {
+					t.Fatalf("offsets mismatch (-want +got):\n%s", diff)
+				}
+			})
+		})
+	}
 }
 
 func TestSymbolRegexpAll(t *testing.T) {
@@ -3409,7 +4076,7 @@ func TestDocChecker(t *testing.T) {
 			t.Errorf("Check(%q): %v", text, skip)
 		}
 	}
-	for _, text := range []string{"zero\x00byte", "xx", "0123456789abcdefghi"} {
+	for _, text := range []string{"zero\x00byte", "\x00starts with null byte", "xx", "0123456789abcdefghi"} {
 		if skip := docChecker.Check([]byte(text), 15, false); skip == SkipReasonNone {
 			t.Errorf("Check(%q) succeeded", text)
 		}
@@ -3421,7 +4088,7 @@ func TestDocChecker(t *testing.T) {
 			t.Errorf("Check(%q): %v", text, skip)
 		}
 	}
-	for _, text := range []string{"zero\x00byte", "xx"} {
+	for _, text := range []string{"zero\x00byte", "\x00starts with null byte", "xx"} {
 		if skip := docChecker.Check([]byte(text), 15, true); skip == SkipReasonNone {
 			t.Errorf("Check(%q) succeeded", text)
 		}
@@ -3772,6 +4439,7 @@ func TestStats(t *testing.T) {
 					Documents:                  0,
 					IndexBytes:                 20,
 					ContentBytes:               0,
+					FileContentBytes:           0,
 					NewLinesCount:              0,
 					DefaultBranchNewLinesCount: 0,
 					OtherBranchesNewLinesCount: 0,
@@ -3798,6 +4466,7 @@ func TestStats(t *testing.T) {
 					Documents:                  2,
 					IndexBytes:                 224,
 					ContentBytes:               28,
+					FileContentBytes:           18,
 					NewLinesCount:              0,
 					DefaultBranchNewLinesCount: 0,
 					OtherBranchesNewLinesCount: 0,
@@ -3836,6 +4505,7 @@ func TestStats(t *testing.T) {
 					Documents:                  2,
 					IndexBytes:                 180,
 					ContentBytes:               28,
+					FileContentBytes:           18,
 					NewLinesCount:              0,
 					DefaultBranchNewLinesCount: 0,
 					OtherBranchesNewLinesCount: 0,
@@ -3848,6 +4518,7 @@ func TestStats(t *testing.T) {
 					Documents:                  2,
 					IndexBytes:                 180,
 					ContentBytes:               28,
+					FileContentBytes:           18,
 					NewLinesCount:              0,
 					DefaultBranchNewLinesCount: 0,
 					OtherBranchesNewLinesCount: 0,
@@ -3880,14 +4551,16 @@ func TestStats(t *testing.T) {
 		got := repoListEntries(b)
 
 		entryEmpty := zoekt.RepoListEntry{Stats: zoekt.RepoStats{
-			Shards:       1,
-			Documents:    0,
-			ContentBytes: 0,
+			Shards:           1,
+			Documents:        0,
+			ContentBytes:     0,
+			FileContentBytes: 0,
 		}}
 		entryNonEmpty := zoekt.RepoListEntry{Stats: zoekt.RepoStats{
-			Shards:       1,
-			Documents:    1,
-			ContentBytes: 14,
+			Shards:           1,
+			Documents:        1,
+			ContentBytes:     14,
+			FileContentBytes: 9,
 		}}
 
 		want := []zoekt.RepoListEntry{
@@ -3927,7 +4600,7 @@ func TestWordSearch(t *testing.T) {
 			t.Fatalf("got %v, want 1 match in 1 file", sres.Files)
 		}
 
-		if sres.Stats.RegexpsConsidered != 0 {
+		if sres.RegexpsConsidered != 0 {
 			t.Fatal("expected regexp to be skipped")
 		}
 
@@ -3961,7 +4634,7 @@ func TestWordSearch(t *testing.T) {
 			t.Fatalf("got %v, want 1 match in 1 file", sres.Files)
 		}
 
-		if sres.Stats.RegexpsConsidered != 0 {
+		if sres.RegexpsConsidered != 0 {
 			t.Fatal("expected regexp to be skipped")
 		}
 
@@ -3981,13 +4654,74 @@ func TestWordSearch(t *testing.T) {
 	})
 }
 
+func TestWordSearchOverlap(t *testing.T) {
+	// "0.0" at offset 2 is not a word, the overlapping one at offset 4 is.
+	b := testShardBuilder(t, nil, Document{Name: "f1", Content: []byte("v10.0.0")})
+
+	sres := searchForTest(t, b,
+		&query.Regexp{
+			Regexp:        mustParseRE(`\b0\.0\b`),
+			CaseSensitive: true,
+			Content:       true,
+		})
+
+	if len(sres.Files) != 1 || len(sres.Files[0].LineMatches) != 1 {
+		t.Fatalf("got %v, want 1 match in 1 file", sres.Files)
+	}
+
+	if got := sres.Files[0].LineMatches[0].LineFragments[0].Offset; got != 4 {
+		t.Errorf("got offset %d, want 4", got)
+	}
+}
+
+// The \bLITERAL\b fast path must find what the regexp finds.
+func TestWordSearchMatchesRegexp(t *testing.T) {
+	for _, tc := range []struct {
+		q, re, content string
+	}{
+		// (?i) folds only the literal. The first is how users type it.
+		{q: `(?i)\bfoo\b`, re: `(?i)\bfoo\b`, content: "x Foo y"},
+		{q: `case:yes \b(?i:foo)\b`, re: `\b(?i:foo)\b`, content: "x Foo y"},
+		// \b next to a non-word character needs a word character on the
+		// other side.
+		{q: `\b@Override\b`, re: `\b@Override\b`, content: "  @Override"},
+		{q: `\b@Override\b`, re: `\b@Override\b`, content: "x@Override"},
+		{q: `case:yes \b-foo\b`, re: `\b-foo\b`, content: "a-foo"},
+		{q: `case:yes \b-foo\b`, re: `\b-foo\b`, content: "x -foo"},
+		{q: `case:yes \bfoo-\b`, re: `\bfoo-\b`, content: "foo-a"},
+		{q: `case:yes \bfoo-\b`, re: `\bfoo-\b`, content: "foo- "},
+		{q: `case:yes \b\.\b`, re: `\b\.\b`, content: "a.b"},
+	} {
+		t.Run(tc.q+" in "+tc.content, func(t *testing.T) {
+			b := testShardBuilder(t, nil, Document{Name: "f1", Content: []byte(tc.content)})
+			q, err := query.Parse(tc.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got [][]int
+			for _, f := range searchForTest(t, b, q).Files {
+				for _, lm := range f.LineMatches {
+					for _, fr := range lm.LineFragments {
+						got = append(got, []int{int(fr.Offset), int(fr.Offset) + fr.MatchLength})
+					}
+				}
+			}
+			want := regexp.MustCompile(tc.re).FindAllStringIndex(tc.content, -1)
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("matches (-regexp +search):\n%s", diff)
+			}
+		})
+	}
+}
+
 // Simple benchmark focused on chunk match scoring. It creates a single file that will have a 1000-line chunk match.
 // The benchmark time is expected to be strongly correlated with time spent assembling and scoring this chunk.
 func BenchmarkScoreChunkMatches(b *testing.B) {
 	ctx := context.Background()
 	var builder strings.Builder
 	for i := range 1000 {
-		builder.WriteString(fmt.Sprintf("line-%d one one one two two two three three three four four four five five\n", i))
+		fmt.Fprintf(&builder, "line-%d one one one two two two three three three four four four five five\n", i)
 	}
 
 	searcher := searcherForTest(b, testShardBuilder(b, nil,
@@ -4012,6 +4746,20 @@ func BenchmarkScoreChunkMatches(b *testing.B) {
 
 			matches := sres.Files
 			if len(matches) == 0 {
+				b.Fatalf("want file index, got none")
+			}
+		}
+	})
+
+	b.Run("score large ChunkMatch with BM25", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for b.Loop() {
+			sres, err := searcher.Search(ctx, q, &zoekt.SearchOptions{ChunkMatches: true, NumContextLines: 1, UseBM25Scoring: true})
+			if err != nil {
+				b.Fatal(err)
+			}
+			if len(sres.Files) == 0 {
 				b.Fatalf("want file index, got none")
 			}
 		}
