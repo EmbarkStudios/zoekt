@@ -117,12 +117,14 @@ func versionFromPath(path string) (string, int) {
 	return path[:und], version
 }
 
-func (s *DirectoryWatcher) scan() error {
+// ShardPaths lists the shard files in dir that a directory searcher would
+// load: for each shard name, only the newest index format this build reads.
+func ShardPaths(dir string) ([]string, error) {
 	// NOTE: if you change which file extensions are read, please update the
 	// watch implementation.
-	fs, err := filepath.Glob(filepath.Join(s.dir, "*.zoekt"))
+	fs, err := filepath.Glob(filepath.Join(dir, "*.zoekt"))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	latest := map[string]int{}
@@ -140,12 +142,23 @@ func (s *DirectoryWatcher) scan() error {
 		}
 	}
 
+	paths := fs[:0]
+	for _, fn := range fs {
+		if name, version := versionFromPath(fn); latest[name] == version {
+			paths = append(paths, fn)
+		}
+	}
+	return paths, nil
+}
+
+func (s *DirectoryWatcher) scan() error {
+	fs, err := ShardPaths(s.dir)
+	if err != nil {
+		return err
+	}
+
 	ts := map[string]time.Time{}
 	for _, fn := range fs {
-		if name, version := versionFromPath(fn); latest[name] != version {
-			continue
-		}
-
 		fi, err := os.Lstat(fn)
 		if err != nil {
 			continue
