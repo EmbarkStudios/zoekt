@@ -17,6 +17,7 @@ package search
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -24,10 +25,12 @@ import (
 	"log"
 	"math"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/quick"
 	"time"
@@ -1424,4 +1427,150 @@ func waitForPredicate(deadline time.Time, tick time.Duration, pred func() bool) 
 	}
 
 	return pred()
+}
+
+func writeTestShard(t *testing.T, path string, repo *zoekt.Repository, docs ...index.Document) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := testShardBuilder(t, repo, docs...).Write(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// inotifyInstances counts this process's inotify file descriptors, or -1 where
+// /proc is unavailable.
+func inotifyInstances(t *testing.T) int {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return -1
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return -1
+	}
+	n := 0
+	for _, entry := range entries {
+		if target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name())); err == nil && target == "anon_inode:inotify" {
+			n++
+		}
+	}
+	return n
+}
+
+func TestNewShardSearcher(t *testing.T) {
+	dir := t.TempDir()
+	writeTestShard(t, filepath.Join(dir, "one_v16.00000.zoekt"), &zoekt.Repository{ID: 1, Name: "one"},
+		index.Document{Name: "a.go", Content: []byte("needle\nneedle\n")})
+	writeTestShard(t, filepath.Join(dir, "two_v16.00000.zoekt"), &zoekt.Repository{ID: 2, Name: "two"},
+		index.Document{Name: "b.go", Content: []byte("needle\n")},
+		index.Document{Name: "c.go", Content: []byte("haystack\n")})
+	// Older and too new index formats of a loaded shard name are skipped.
+	writeTestShard(t, filepath.Join(dir, "two_v15.00000.zoekt"), &zoekt.Repository{ID: 2, Name: "two"},
+		index.Document{Name: "stale.go", Content: []byte("needle\n")})
+	writeTestShard(t, filepath.Join(dir, "two_v99.00000.zoekt"), &zoekt.Repository{ID: 2, Name: "two"},
+		index.Document{Name: "future.go", Content: []byte("needle\n")})
+
+	paths, err := ShardPaths(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(dir, "one_v16.00000.zoekt"), filepath.Join(dir, "two_v16.00000.zoekt")}
+	if diff := cmp.Diff(want, paths); diff != "" {
+		t.Fatalf("ShardPaths (-want, +got):\n%s", diff)
+	}
+
+	before := inotifyInstances(t)
+	ss, err := NewShardSearcher(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	if after := inotifyInstances(t); after != before {
+		t.Fatalf("inotify instances = %d after NewShardSearcher, want %d", after, before)
+	}
+
+	ctx := context.Background()
+	q := &query.Substring{Pattern: "needle", Content: true}
+	res, err := ss.Search(ctx, q, &zoekt.SearchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range res.Files {
+		names = append(names, f.FileName)
+	}
+	sort.Strings(names)
+	if diff := cmp.Diff([]string{"a.go", "b.go"}, names); diff != "" {
+		t.Fatalf("files (-want, +got):\n%s", diff)
+	}
+
+	counted, ok := ss.(zoekt.CountedSearcher)
+	if !ok {
+		t.Fatalf("%T does not implement zoekt.CountedSearcher", ss)
+	}
+	bounded := &zoekt.SearchOptions{MaxDocDisplayCount: 1}
+	res, counts, err := counted.SearchWithExactCount(ctx, ctx, q, bounded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Files) != 1 {
+		t.Fatalf("files = %d, want the bounded window of 1", len(res.Files))
+	}
+	if counts == nil || counts.MatchCount != 3 || counts.FileCount != 2 {
+		t.Fatalf("exact counts = %+v, want 3 matches in 2 files", counts)
+	}
+
+	expired, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, counts, err := counted.SearchWithExactCount(ctx, expired, q, bounded); err != nil || counts != nil {
+		t.Fatalf("expired count context: counts = %+v, err = %v; want nil counts and no error", counts, err)
+	}
+
+	whole, err := ss.Search(ctx, q, &zoekt.SearchOptions{Whole: true})
+	if err != nil || len(whole.Files) == 0 {
+		t.Fatalf("whole search: %v, err %v", whole, err)
+	}
+
+	rl, err := ss.List(ctx, &query.Const{Value: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rl.Repos) != 2 {
+		t.Fatalf("repos = %d, want 2", len(rl.Repos))
+	}
+
+	ss.Close()
+	// Results must stay readable after Close unmaps the shards.
+	for _, f := range whole.Files {
+		if !bytes.Contains(f.Content, []byte("needle")) {
+			t.Fatalf("content of %s after Close = %q", f.FileName, f.Content)
+		}
+	}
+	if res, err := ss.Search(ctx, q, &zoekt.SearchOptions{}); err != nil || len(res.Files) != 0 {
+		t.Fatalf("search after Close: %d files, err %v; want no shards searched", len(res.Files), err)
+	}
+}
+
+func TestNewShardSearcherFailsOnBadShard(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "one_v16.00000.zoekt")
+	writeTestShard(t, good, &zoekt.Repository{ID: 1, Name: "one"},
+		index.Document{Name: "a.go", Content: []byte("needle\n")})
+	bad := filepath.Join(dir, "bad_v16.00000.zoekt")
+	if err := os.WriteFile(bad, []byte("not a zoekt shard, padded to be mappable"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := NewShardSearcher([]string{good, bad}); err == nil || !strings.Contains(err.Error(), bad) {
+		t.Fatalf("err = %v, want an error naming %s", err, bad)
+	}
+	if _, err := NewShardSearcher([]string{filepath.Join(dir, "missing.zoekt")}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("err = %v, want os.ErrNotExist", err)
+	}
+	if _, err := ShardPaths(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ShardPaths err = %v, want os.ErrNotExist", err)
+	}
 }

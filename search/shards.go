@@ -260,6 +260,71 @@ func newDirectorySearcher(dir string, waitUntilReady bool) (zoekt.Streamer, erro
 	return &typeRepoSearcher{Streamer: ds}, nil
 }
 
+// NewShardSearcher returns a searcher over a fixed set of shard files. Unlike
+// NewDirectorySearcher it starts no directory watcher, so it holds no inotify
+// watch and never picks up later changes. It fails if any shard fails to load.
+//
+// Close unmaps the shards at once rather than from a finalizer, so the caller
+// must not call it while a search is running. Results never alias the shards.
+func NewShardSearcher(paths []string) (zoekt.Streamer, error) {
+	shards := make(map[string]zoekt.Searcher, len(paths))
+	for _, path := range paths {
+		if _, ok := shards[path]; ok {
+			continue
+		}
+		shard, err := loadShard(path)
+		if err != nil {
+			for _, loaded := range shards {
+				loaded.Close()
+			}
+			return nil, fmt.Errorf("load shard %s: %w", path, err)
+		}
+		shards[path] = shard
+	}
+
+	ss := newShardedSearcher(int64(runtime.GOMAXPROCS(0)))
+	if err := replaceOrRecover(ss, shards); err != nil {
+		for _, loaded := range shards {
+			loaded.Close()
+		}
+		return nil, err
+	}
+	ss.markReady()
+	return &typeRepoSearcher{Streamer: &shardSearcher{shardedSearcher: ss}}, nil
+}
+
+// replaceOrRecover reports a shard that loaded but panics when listed as an
+// error, so a corrupt shard fails NewShardSearcher instead of the process.
+func replaceOrRecover(ss *shardedSearcher, shards map[string]zoekt.Searcher) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("list shards: %v", r)
+		}
+	}()
+	ss.replace(shards)
+	return nil
+}
+
+// shardSearcher owns a fixed shard set, so Close can unmap it directly.
+type shardSearcher struct {
+	*shardedSearcher
+	closeOnce sync.Once
+}
+
+func (s *shardSearcher) Close() {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		shards := s.shards
+		s.shards = make(map[string]*rankedShard)
+		s.ranked.Store([]*rankedShard{})
+		s.mu.Unlock()
+
+		for _, shard := range shards {
+			shard.Close()
+		}
+	})
+}
+
 type directorySearcher struct {
 	zoekt.Streamer
 
@@ -1235,8 +1300,16 @@ func (ss *shardedSearcher) List(ctx context.Context, q query.Q, opts *zoekt.List
 	}
 	close(feeder)
 
+	// Wait for the workers even on an early error, so no shard is read after
+	// List returns and a caller may close it.
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	for range runtime.GOMAXPROCS(0) {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			for s := range feeder {
 				listOneShard(ctx, s, q, opts, all)
 			}
