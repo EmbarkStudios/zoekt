@@ -1009,6 +1009,8 @@ func (ss *shardedSearcher) search(ctx, countCtx context.Context, q query.Q, opts
 		}
 		tr.Finish()
 	}()
+	// A wall-time expiry after the last shard finished must not discard a complete exact result.
+	requestCtx := ctx
 	ctx, cancel := withMaxWallTime(ctx, opts)
 	defer cancel()
 
@@ -1056,7 +1058,7 @@ func (ss *shardedSearcher) search(ctx, countCtx context.Context, q query.Q, opts
 	aggregate.Wait = wait
 	aggregate.Duration = time.Since(start)
 	if countCtx != nil {
-		if err := ctx.Err(); err != nil {
+		if err := requestCtx.Err(); err != nil {
 			return nil, nil, err
 		}
 	}
